@@ -148,15 +148,27 @@ export class WhalePlayer {
   }
 }
 
-/** 给定可用格子，算出保持 16:9 的鲸鱼字符尺寸（最多 96×27，即源分辨率 1:1）。 */
-export function fitWhale(cols, rows) {
+/**
+ * 一个字符格子的物理高宽比（height / width）。Monospace 字体通常在 2.0–2.4，
+ * 取决于字体和行高；算错它，鲸鱼在终端里就会被拉长或压扁。
+ */
+export const DEFAULT_CELL_ASPECT = 2
+
+/**
+ * 给定可用格子，算出保持 16:9 的鲸鱼字符尺寸（最多 96×27，即源分辨率 1:1）。
+ * @param cols - 可用列数。
+ * @param rows - 可用行数。
+ * @param aspect - 字符格高宽比；行数 = 列数 / (16:9) / aspect。
+ */
+export function fitWhale(cols, rows, aspect = DEFAULT_CELL_ASPECT) {
   const maxCols = Math.min(SOURCE.width / 2, Math.max(0, cols))
   if (maxCols < 16 || rows < 6) return null
+  const ratio = SOURCE.width / SOURCE.height // 16:9
   let width = Math.floor(maxCols)
-  let height = Math.round((width * SOURCE.height * 2) / SOURCE.width / 4) // = 9W/32
+  let height = Math.round(width / ratio / aspect)
   if (height > rows) {
     height = Math.floor(rows)
-    width = Math.min(width, Math.floor((height * SOURCE.width * 4) / (SOURCE.height * 2)))
+    width = Math.min(width, Math.floor(height * ratio * aspect))
   }
   if (width < 16 || height < 6) return null
   return { cols: width, rows: height }

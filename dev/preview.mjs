@@ -177,5 +177,13 @@ await app.runCommand('/orca')
 app.whale.startedAt = performance.now() - 2000
 show('/orca：正文被盖上（Esc 可打断，播完自动恢复）')
 
+app.entries = []
+await app.runCommand('/aspect')
+show('/aspect：校准方块（当前 2.0，方块看起来应接近正方形）')
+
+app.entries = []
+await app.runCommand('/aspect 2.4')
+show('/aspect 2.4：同样的 20 列宽，行数从 10 变 8 —— 鲸鱼也会跟着变宽')
+
 await app.shutdown()
 console.log('\n[preview] 结束：终端已归还，定时器已清理')

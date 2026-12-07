@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Terminal } from './term.js'
-import { WhalePlayer, fitWhale } from './whale.js'
+import { DEFAULT_CELL_ASPECT, WhalePlayer, fitWhale } from './whale.js'
 import {
   bold,
   cyan,
@@ -56,6 +56,8 @@ export class InkApp {
     this.whaleTimer = null
     this.whaleSplash = false
     this.whaleWasActive = false
+    // 终端字体不同，字符格子高宽比不同；算错了鲸鱼会被拉长
+    this.cellAspect = Number(process.env.DSH_TUI_INK_CELL_ASPECT) || DEFAULT_CELL_ASPECT
     // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
     this.term =
       options.term ??
@@ -199,7 +201,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /orca /quit')
+        this.push('info', '可用命令：/help /model /clear /new /orca /aspect /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -208,6 +210,18 @@ export class InkApp {
         this.entries = []
         this.scroll = 0
         break
+      case 'aspect': {
+        const value = Number.parseFloat(argument)
+        if (Number.isFinite(value)) {
+          this.cellAspect = Math.min(4, Math.max(1.2, value))
+          this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
+        }
+        this.push('info', `字符格高宽比 ${this.cellAspect}（下面这个方块看上去应该是正方形；不对就 /aspect 2.2 这样调）`)
+        const side = 20
+        const rows = Math.max(1, Math.round(side / this.cellAspect))
+        for (let i = 0; i < rows; i++) this.push('info', '█'.repeat(side))
+        break
+      }
       case 'orca':
       case 'whale':
         // 显式播放时盖住正文 5.7 秒（splash），结束自动恢复
@@ -687,7 +701,7 @@ export class InkApp {
   /** 把当前帧按可用空间等比缩放后贴到空白行上：有内容的地方不覆盖，效果是背景水印。 */
   paintWhale(window, bodyRows, cols) {
     if (!this.whale.active) return
-    const size = fitWhale(cols, bodyRows)
+    const size = fitWhale(cols, bodyRows, this.cellAspect)
     if (size === null) return
     const art = this.whale.lines(size.cols, size.rows)
     if (art === null) return
