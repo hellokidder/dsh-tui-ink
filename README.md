@@ -130,3 +130,18 @@ dev/overlay-tui.yml  真实 tui profile 的覆盖层（顺便关掉 dsh-tui 行�
 dev/preview.mjs   无 TTY 预览 / 渲染回归
 dev/run-tui.sh    一键启动
 ```
+
+## 位图鲸鱼（图形协议）
+
+字符画有天花板；`assets/whale.frames.png.gz` 是 137 帧光栅化后的真位图（768×432，中灰 + alpha，
+淡入淡出已烘进 alpha），配 pi-tui 的 `renderImage()` 走 Kitty / iTerm2 图形协议：
+
+```sh
+npm run rasterize     # 图集 → 137 帧 PNG（dev/rasterize-whale.mjs）
+npm run whale:image   # 只验证编码：能力检测 + renderImage + 删除序列
+```
+
+实测（cell 8×18）：100×25 个字符格，单帧 13–25KB base64，序列形如
+`\x1b_Ga=T,f=100,q=2,C=1,i=4224,c=100,r=25,…`，结束用 `deleteKittyImage()` 清理。
+
+不支持图像协议的终端仍然走字符版（braille/quad/half/ascii），由 `/fill` 切换。
