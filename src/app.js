@@ -1,0 +1,733 @@
+import { randomUUID } from 'node:crypto'
+import { Terminal } from './term.js'
+import {
+  bold,
+  cyan,
+  dim,
+  green,
+  magenta,
+  red,
+  tailText,
+  textWidth,
+  truncateText,
+  wrapText,
+  yellow,
+} from './text.js'
+
+const MAX_ENTRIES = 3000
+const SHOW_CURSOR = '\x1b[?25h'
+const HIDE_CURSOR = '\x1b[?25l'
+
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+
+/**
+ * 一台最小可用的终端 UI。
+ *
+ * 职责边界很清楚：它只做「把 ctx 上的事件变成字符、把按键变成 ctx 上的调用」。
+ * 它不拥有 agent 生命周期（ctx.agents 拥有），也不拥有会话（session 拥有）。
+ */
+export class InkApp {
+  constructor(ctx, config, options = {}) {
+    this.ctx = ctx
+    this.config = config ?? {}
+    this.entries = []
+    this.input = ''
+    this.cursor = 0
+    this.status = 'idle'
+    this.statusDetail = ''
+    this.modal = null
+    this.scroll = 0
+    this.sessionId = null
+    this.session = null
+    this.handle = null
+    this.agent = null
+    this.current = null
+    this.usage = { input: 0, output: 0 }
+    this.modelLabel = ''
+    this.quitting = false
+    this.frameTimer = null
+    this.spinnerTimer = null
+    this.spinnerFrame = 0
+    this.disposers = []
+    this.toolOpen = undefined
+    this.lastLines = []
+    // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
+    this.term =
+      options.term ??
+      new Terminal({
+        onKey: (key) => this.handleKey(key),
+        onResize: () => this.requestRender(),
+      })
+  }
+
+  // ── 生命周期 ────────────────────────────────────────────────────────────
+
+  async start() {
+    this.term.start()
+    this.subscribe()
+    this.spinnerTimer = setInterval(() => {
+      if (this.status === 'running' || this.modal !== null) {
+        this.spinnerFrame += 1
+        this.requestRender()
+      }
+    }, 160)
+    const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
+    if (selection) this.modelLabel = `${selection.provider}/${selection.model}`
+    this.push('info', 'dsh-tui-ink · 输入内容回车发送，Ctrl+C 取消/退出，/help 看命令')
+    this.requestRender()
+  }
+
+  subscribe() {
+    const on = (name, handler) => {
+      const off = this.ctx.on(name, handler)
+      if (typeof off === 'function') this.disposers.push(off)
+    }
+    on('agent/status', ({ agent, status }) => {
+      if (!this.isMine(agent)) return
+      this.status = status === 'running' ? 'running' : 'idle'
+      this.requestRender()
+    })
+    on('agent/assistant-stream', ({ agent, frame }) => this.onStream(agent, frame))
+    on('agent/error', ({ agent, error }) => {
+      if (!this.isMine(agent)) return
+      this.push('error', `运行错误：${describeError(error)}`)
+    })
+    on('session/event', (session, event) => {
+      if (this.sessionId === null || String(session.id) !== String(this.sessionId)) return
+      this.onEvent(event)
+    })
+    on('approval/request', (request, next) => this.onApproval(request, next))
+    on('user-questions/request', (request, next) => this.onQuestion(request, next))
+  }
+
+  isMine(agent) {
+    if (this.sessionId === null || agent === undefined) return false
+    return String(agent.session?.id) === String(this.sessionId)
+  }
+
+  /** 幂等收尾：quit 先调一次，effect disposer 再调一次也没事。 */
+  async shutdown() {
+    clearTimeout(this.frameTimer)
+    clearInterval(this.spinnerTimer)
+    this.frameTimer = null
+    this.spinnerTimer = null
+    this.resolveModal('cancelled')
+    for (const off of this.disposers.splice(0)) {
+      try {
+        off()
+      } catch {}
+    }
+    this.term.stop()
+    try {
+      await this.handle?.dispose?.()
+    } catch {}
+    this.handle = null
+    this.agent = null
+    try {
+      if (this.session !== null) await this.ctx.get('sessions')?.flush?.(this.session)
+    } catch {}
+  }
+
+  // ── agent 桥 ────────────────────────────────────────────────────────────
+
+  async ensureAgent() {
+    if (this.agent !== null) return this.agent
+    const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
+    this.sessionId = `session-${randomUUID()}`
+    if (selection) this.modelLabel = `${selection.provider}/${selection.model}`
+    this.handle = await this.ctx.agents.create({
+      sessionId: this.sessionId,
+      meta: { cwd: process.cwd() },
+      agentOptions: selection ? { ...selection } : undefined,
+    })
+    this.agent = this.handle.agent
+    this.session = this.agent.session
+    return this.agent
+  }
+
+  async submit() {
+    const text = this.input.trim()
+    if (text === '') return
+    this.input = ''
+    this.cursor = 0
+    this.scroll = 0
+    if (text.startsWith('/')) {
+      await this.runCommand(text)
+      return
+    }
+    this.push('user', text)
+    this.requestRender()
+    try {
+      const agent = await this.ensureAgent()
+      this.status = 'running'
+      // createUserMessage 的实现就是 { ...input, id: randomUUID(), role: 'user' } 再深冻结；
+      // 这里照着造，省掉一个对宿主包的直接 import（开发期用覆盖层加载时解析不到）。
+      const message = deepFreeze({
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' },
+      })
+      agent.followup(message)
+    } catch (error) {
+      this.status = 'idle'
+      this.push('error', `发送失败：${describeError(error)}`)
+    }
+  }
+
+  async runCommand(line) {
+    const [name, ...rest] = line.slice(1).trim().split(/\s+/)
+    const argument = rest.join(' ')
+    switch (name) {
+      case 'help':
+        this.push('info', '可用命令：/help /model /clear /new /quit')
+        break
+      case 'model':
+        this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
+        break
+      case 'clear':
+        this.entries = []
+        this.scroll = 0
+        break
+      case 'new':
+        await this.resetAgent()
+        this.entries = []
+        this.push('info', '已开启新会话')
+        break
+      case 'quit':
+      case 'exit':
+        await this.quit(0)
+        return
+      default:
+        this.push('error', `未知命令：/${name || ''}`)
+        break
+    }
+    this.requestRender()
+  }
+
+  async resetAgent() {
+    try {
+      await this.handle?.dispose?.()
+    } catch {}
+    this.handle = null
+    this.agent = null
+    this.session = null
+    this.sessionId = null
+    this.current = null
+    this.status = 'idle'
+  }
+
+  // ── 事件 → 条目 ─────────────────────────────────────────────────────────
+
+  onStream(agent, frame) {
+    if (!this.isMine(agent)) return
+    if (frame.type === 'chunk') {
+      const chunk = frame.chunk
+      if (chunk?.type !== 'text-delta' || !chunk.text) return
+      if (this.current === null) {
+        this.current = { kind: 'assistant', text: '', streaming: true }
+        this.entries.push(this.current)
+        this.trimEntries()
+      }
+      this.current.text += chunk.text
+      this.requestRender()
+    }
+  }
+
+  onEvent(event) {
+    switch (event.type) {
+      case 'turn/start':
+        this.status = 'running'
+        this.requestRender()
+        break
+      case 'assistant/message': {
+        const text = extractText(event.message)
+        if (this.current !== null) {
+          if (this.current.text === '') this.current.text = text
+          this.current.streaming = false
+          this.current = null
+        } else if (text !== '') {
+          this.push('assistant', text)
+        }
+        if (event.usage) {
+          this.usage.input += event.usage.inputTokens ?? 0
+          this.usage.output += event.usage.outputTokens ?? 0
+        }
+        this.requestRender()
+        break
+      }
+      case 'tool/call':
+        this.push('tool', `${event.name} ${formatArguments(event.arguments)}`)
+        this.toolOpen = this.entries.length - 1
+        break
+      case 'tool/result': {
+        const entry = this.entries[this.toolOpen]
+        if (entry !== undefined && entry.kind === 'tool') {
+          entry.text = `${event.error ? '✗' : '✓'} ${entry.text.replace(/^[✓✗] /, '')}`
+          entry.kind = event.error ? 'error' : 'tool-done'
+          this.toolOpen = undefined
+        }
+        this.requestRender()
+        break
+      }
+      case 'turn/end':
+        this.status = 'idle'
+        this.current = null
+        this.pushTurnEnd(event.reason)
+        this.requestRender()
+        break
+      default:
+        break
+    }
+  }
+
+  pushTurnEnd(reason) {
+    switch (reason?.kind) {
+      case 'completed':
+        return
+      case 'interrupted':
+        this.push('info', '⏹ 已中断')
+        return
+      case 'aborted':
+        this.push('info', '⏹ 已取消')
+        return
+      case 'error':
+        this.push('error', `✗ ${describeError(reason.error)}`)
+        return
+      case 'blocked':
+        this.push('error', '✗ 被拦截')
+        return
+      case 'max-tokens':
+        this.push('error', '✗ 达到输出上限')
+        return
+      default:
+        this.push('info', `（turn 结束：${reason?.kind ?? 'unknown'}）`)
+        return
+    }
+  }
+
+  // ── 交互接缝：审批与提问 ────────────────────────────────────────────────
+
+  onApproval(request, next) {
+    if (request.agent === undefined || String(request.agent.session?.id) !== String(this.sessionId)) {
+      return next()
+    }
+    return new Promise((resolve) => {
+      const onAbort = () => this.resolveModal('cancelled')
+      request.signal?.addEventListener?.('abort', onAbort, { once: true })
+      this.modal = {
+        type: 'approval',
+        request,
+        finish: (outcome) => {
+          request.signal?.removeEventListener?.('abort', onAbort)
+          this.modal = null
+          this.requestRender()
+          resolve(outcome)
+        },
+      }
+      this.requestRender()
+    })
+  }
+
+  onQuestion(request, next) {
+    if (request.agent === undefined || String(request.agent.session?.id) !== String(this.sessionId)) {
+      return next()
+    }
+    return new Promise((resolve) => {
+      this.modal = {
+        type: 'question',
+        request,
+        index: 0,
+        typed: '',
+        finish: (answer) => {
+          this.modal = null
+          this.requestRender()
+          resolve(answer)
+        },
+      }
+      this.requestRender()
+    })
+  }
+
+  resolveModal(outcome) {
+    const modal = this.modal
+    if (modal === null) return
+    if (modal.type === 'approval') {
+      modal.finish(outcome)
+      return
+    }
+    modal.finish(declineAll(modal.request.questions))
+  }
+
+  // ── 键盘 ────────────────────────────────────────────────────────────────
+
+  handleKey(key) {
+    if (this.modal !== null) {
+      this.handleModalKey(key)
+      return
+    }
+    switch (key.type) {
+      case 'text':
+        this.input = this.input.slice(0, this.cursor) + key.text + this.input.slice(this.cursor)
+        this.cursor += key.text.length
+        this.requestRender()
+        return
+      case 'enter':
+        void this.submit()
+        return
+      case 'backspace':
+        if (this.cursor > 0) {
+          this.input = this.input.slice(0, this.cursor - 1) + this.input.slice(this.cursor)
+          this.cursor -= 1
+        }
+        this.requestRender()
+        return
+      case 'delete':
+        this.input = this.input.slice(0, this.cursor) + this.input.slice(this.cursor + 1)
+        this.requestRender()
+        return
+      case 'left':
+        this.cursor = Math.max(0, this.cursor - 1)
+        this.requestRender()
+        return
+      case 'right':
+        this.cursor = Math.min(this.input.length, this.cursor + 1)
+        this.requestRender()
+        return
+      case 'home':
+        this.cursor = 0
+        this.requestRender()
+        return
+      case 'end':
+        this.cursor = this.input.length
+        this.requestRender()
+        return
+      case 'up':
+        this.scroll += 1
+        this.requestRender()
+        return
+      case 'down':
+        this.scroll = Math.max(0, this.scroll - 1)
+        this.requestRender()
+        return
+      case 'pageup':
+        this.scroll += 10
+        this.requestRender()
+        return
+      case 'pagedown':
+        this.scroll = Math.max(0, this.scroll - 10)
+        this.requestRender()
+        return
+      case 'escape':
+        this.input = ''
+        this.cursor = 0
+        this.requestRender()
+        return
+      case 'ctrl':
+        this.handleCtrl(key.name)
+        return
+      default:
+        return
+    }
+  }
+
+  handleCtrl(name) {
+    if (name === 'c') {
+      if (this.status === 'running') {
+        this.agent?.cancel?.({ kind: 'user' })
+        this.push('info', '⏹ 已发出取消')
+        this.requestRender()
+        return
+      }
+      if (this.input !== '') {
+        this.input = ''
+        this.cursor = 0
+        this.requestRender()
+        return
+      }
+      void this.quit(0)
+      return
+    }
+    if (name === 'd') {
+      void this.quit(0)
+      return
+    }
+    if (name === 'a') {
+      this.cursor = 0
+    } else if (name === 'e') {
+      this.cursor = this.input.length
+    } else if (name === 'u') {
+      this.input = this.input.slice(this.cursor)
+      this.cursor = 0
+    } else if (name === 'k') {
+      this.input = this.input.slice(0, this.cursor)
+    } else if (name === 'w') {
+      const head = this.input.slice(0, this.cursor).replace(/\S+\s*$/, '')
+      this.input = head + this.input.slice(this.cursor)
+      this.cursor = head.length
+    }
+    this.requestRender()
+  }
+
+  handleModalKey(key) {
+    const modal = this.modal
+    if (modal.type === 'approval') {
+      if (key.type === 'text' && key.text.toLowerCase() === 'y') {
+        modal.finish('allowed-once')
+        return
+      }
+      if (key.type === 'text' && key.text.toLowerCase() === 'n') {
+        modal.finish('rejected')
+        return
+      }
+      if (key.type === 'enter' || key.type === 'escape' || (key.type === 'ctrl' && key.name === 'c')) {
+        modal.finish('rejected')
+      }
+      return
+    }
+    // question
+    if (key.type === 'text') {
+      modal.typed += key.text
+    } else if (key.type === 'backspace') {
+      modal.typed = modal.typed.slice(0, -1)
+    } else if (key.type === 'enter') {
+      this.answerQuestion(modal)
+      return
+    } else if (key.type === 'escape') {
+      modal.finish(declineAll(modal.request.questions))
+      return
+    } else if (key.type === 'ctrl' && key.name === 'c') {
+      modal.finish(declineAll(modal.request.questions))
+      return
+    }
+    this.requestRender()
+  }
+
+  answerQuestion(modal) {
+    const questions = modal.request.questions ?? []
+    const question = questions[modal.index]
+    if (question === undefined) {
+      modal.finish({ answers: [] })
+      return
+    }
+    const typed = modal.typed.trim()
+    const answers = []
+    const options = question.options ?? []
+    if (typed === '') {
+      answers.push({ id: question.id, selected: [], custom: '（跳过）' })
+    } else {
+      const picked = typed
+        .split(/[\s,，]+/)
+        .map((part) => Number.parseInt(part, 10))
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= options.length)
+      if (picked.length > 0) {
+        answers.push({ id: question.id, selected: picked.map((n) => options[n - 1].label) })
+      } else {
+        answers.push({ id: question.id, selected: [], custom: typed })
+      }
+    }
+    // 剩下的问题统一跳过，避免把整轮卡在这里
+    for (let i = modal.index + 1; i < questions.length; i++) {
+      answers.push({ id: questions[i].id, selected: [], custom: '（跳过）' })
+    }
+    modal.finish({ answers })
+  }
+
+  // ── 渲染 ────────────────────────────────────────────────────────────────
+
+  requestRender() {
+    if (this.frameTimer !== null || this.quitting) return
+    this.frameTimer = setTimeout(() => {
+      this.frameTimer = null
+      try {
+        this.paint()
+      } catch (error) {
+        // 渲染崩了就先把终端还回去再报错，否则用户会留在 raw mode 里
+        this.quitting = true
+        this.term.stop()
+        process.stderr.write(`[dsh-tui-ink] 渲染失败：${error?.stack ?? error}\n`)
+        this.ctx.get('appExit')?.(1)
+      }
+    }, 24)
+  }
+
+  push(kind, text) {
+    this.entries.push({ kind, text })
+    this.trimEntries()
+  }
+
+  trimEntries() {
+    if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES)
+  }
+
+  paint() {
+    if (this.quitting) return
+    const { cols, rows } = this.term.size()
+    const modalLines = this.modal === null ? [] : this.modalText()
+    const inputLines = this.modal === null ? 1 : modalLines.length
+    const bodyRows = Math.max(1, rows - 2 - inputLines)
+    const body = this.bodyLines(cols)
+    const maxScroll = Math.max(0, body.length - bodyRows)
+    this.scroll = Math.min(Math.max(0, this.scroll), maxScroll)
+    const end = body.length - this.scroll
+    const window = body.slice(Math.max(0, end - bodyRows), end)
+    while (window.length < bodyRows) window.unshift('')
+
+    const lines = [truncateText(this.headerText(), cols), ...window]
+    if (this.modal === null) {
+      lines.push(this.inputText(cols))
+    } else {
+      lines.push(...modalLines)
+    }
+    lines.push(truncateText(this.footerText(cols), cols))
+
+    const clipped = lines.slice(0, rows)
+    this.lastLines = clipped
+    let frame = '\x1b[?2026h'
+    for (let i = 0; i < clipped.length; i++) {
+      frame += `\x1b[${i + 1};1H${clipped[i]}\x1b[K`
+    }
+    frame += `\x1b[${clipped.length + 1};1H\x1b[J\x1b[?2026l`
+    if (this.modal === null) {
+      const row = 1 + bodyRows
+      const before = this.input.slice(0, this.cursor)
+      // 行首固定是 " › "（3 格），光标落在下一个字符的位置上
+      const col = 4 + textWidth(before)
+      frame += `\x1b[${row + 1};${Math.min(col, cols)}H${SHOW_CURSOR}`
+    } else {
+      frame += HIDE_CURSOR
+    }
+    this.term.write(frame)
+  }
+
+  headerText() {
+    const detail = this.statusDetail === '' ? '工作中' : this.statusDetail
+    const status =
+      this.status === 'running'
+        ? yellow(`${SPINNER[this.spinnerFrame % SPINNER.length]} ${detail}`)
+        : dim('就绪')
+    const label = this.modelLabel === '' ? dim('未选模型') : this.modelLabel
+    return ` ${cyan('dsh-tui-ink')} ${dim('·')} ${label} ${dim('·')} ${status}`
+  }
+
+  footerText(cols) {
+    const hints =
+      this.modal === null
+        ? 'Enter 发送 · Ctrl+C 取消/退出 · ↑↓ 翻历史'
+        : this.modal.type === 'approval'
+          ? 'y 允许 · n 拒绝 · Esc 取消'
+          : '输入序号回车 · Esc 跳过'
+    const usage =
+      this.usage.input + this.usage.output > 0
+        ? ` ${dim(`↑${this.usage.input} ↓${this.usage.output}`)}`
+        : ''
+    if (textWidth(hints) + textWidth(usage) + 2 > cols) return ` ${dim(hints)}`
+    return ` ${dim(hints)}${usage}`
+  }
+
+  inputText(cols) {
+    const avail = Math.max(8, cols - 2)
+    const text = tailText(this.input, avail)
+    return ` ${cyan('›')} ${text}`
+  }
+
+  modalText() {
+    const modal = this.modal
+    if (modal.type === 'approval') {
+      const request = modal.request
+      const reason = request.displayReason?.zh ?? request.displayReason?.en ?? request.reason
+      const head = ` ${yellow('工具需要批准')} ${bold(request.toolName)}${request.callId ? dim(` · ${request.callId}`) : ''}`
+      const detail = reason ? ` ${dim(String(reason).slice(0, 120))}` : ''
+      return [truncateText(head, 200), truncateText(detail || ' ', 200)]
+    }
+    const questions = modal.request.questions ?? []
+    const question = questions[modal.index]
+    if (question === undefined) return [' ']
+    const head = ` ${magenta('提问')} ${bold(question.header ?? question.question)}`
+    const options = (question.options ?? []).map((option, i) => `${i + 1}. ${option.label}`).join('  ')
+    const typed = modal.typed === '' ? dim('（输入序号或自定义回答）') : modal.typed
+    const lines = [truncateText(head, 200), truncateText(` ${question.question}`, 200)]
+    if (options !== '') lines.push(truncateText(` ${options}`, 200))
+    lines.push(truncateText(` › ${typed}`, 200))
+    return lines
+  }
+
+  bodyLines(cols) {
+    const width = Math.max(4, cols - 3)
+    const out = []
+    for (const entry of this.entries) {
+      const prefix =
+        entry.kind === 'user'
+          ? ` ${cyan('›')} `
+          : entry.kind === 'error'
+            ? ` ${red('✗')} `
+            : entry.kind === 'tool' || entry.kind === 'tool-done'
+              ? ` ${dim('·')} `
+              : '   '
+      const text = entry.kind === 'error' ? red(entry.text) : entry.kind === 'info' ? dim(entry.text) : entry.text
+      const wrapped = wrapText(text, width)
+      for (let i = 0; i < wrapped.length; i++) {
+        out.push(`${i === 0 ? prefix : '   '}${wrapped[i]}`)
+      }
+    }
+    return out
+  }
+
+  async quit(code) {
+    if (this.quitting) return
+    this.quitting = true
+    await this.shutdown()
+    const exit = this.ctx.get('appExit')
+    if (typeof exit === 'function') exit(code)
+    else process.exitCode = code
+  }
+}
+
+function deepFreeze(value) {
+  if (value !== null && typeof value === 'object') {
+    for (const key of Object.keys(value)) deepFreeze(value[key])
+    Object.freeze(value)
+  }
+  return value
+}
+
+function extractText(message) {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('')
+}
+
+
+function formatArguments(raw) {
+  try {
+    const parsed = JSON.parse(raw)
+    const preferred = ['command', 'path', 'file_path', 'pattern', 'query', 'url', 'prompt', 'description']
+    for (const key of preferred) {
+      if (typeof parsed[key] === 'string') return truncateText(parsed[key].replace(/\s+/g, ' '), 90)
+    }
+    const text = JSON.stringify(parsed)
+    return truncateText(text ?? '', 90)
+  } catch {
+    return truncateText(String(raw ?? '').replace(/\s+/g, ' '), 90)
+  }
+}
+
+function describeError(error) {
+  if (error === undefined || error === null) return '未知错误'
+  if (typeof error === 'string') return error
+  if (typeof error.message === 'string') return error.message
+  if (typeof error.error?.message === 'string') return error.error.message
+  try {
+    return truncateText(JSON.stringify(error), 300)
+  } catch {
+    return String(error)
+  }
+}
+
+function declineAll(questions) {
+  const list = Array.isArray(questions) ? questions : []
+  return { answers: list.map((question) => ({ id: question.id, selected: [], custom: '（跳过）' })) }
+}

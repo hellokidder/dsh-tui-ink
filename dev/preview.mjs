@@ -1,0 +1,157 @@
+/**
+ * 无 TTY 预览：直接驱动 InkApp，把每一帧的字符行打印出来。
+ *
+ *   node dev/preview.mjs
+ *
+ * 它用假 ctx + 假 Terminal 跑完「输入 → 流式 → 工具卡 → 审批 → 提问 → 结束」，
+ * 所以不需要终端、不需要 API key、也不会碰你的会话。
+ */
+import { InkApp } from '../src/app.js'
+
+const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
+const strip = (line) => line.replace(ANSI, '')
+const RULE = '─'.repeat(76)
+
+const handlers = new Map()
+const services = {
+  agentDefaultModel: {
+    currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' }),
+  },
+  sessions: { flush: async () => true },
+  appExit: (code) => console.log(`[preview] appExit(${code})`),
+}
+
+const fakeAgent = {
+  session: { id: null },
+  followup: (message) => console.log(`[preview] followup → ${message.content[0].text}`),
+  cancel: () => console.log('[preview] cancel'),
+}
+
+const ctx = {
+  get: (key) => services[key],
+  on: (name, handler) => {
+    const list = handlers.get(name) ?? []
+    list.push(handler)
+    handlers.set(name, list)
+    return () => {}
+  },
+  agents: {
+    create: async (options) => {
+      fakeAgent.session.id = options.sessionId
+      console.log(`[preview] agents.create(sessionId=${options.sessionId})`)
+      return { agent: fakeAgent, dispose: async () => {} }
+    },
+  },
+}
+
+const emit = (name, ...args) => {
+  let result
+  for (const handler of handlers.get(name) ?? []) result = handler(...args)
+  return result
+}
+
+const term = {
+  start() {},
+  stop() {},
+  write() {},
+  size: () => ({ cols: 76, rows: 20 }),
+}
+
+const app = new InkApp(ctx, {}, { term })
+
+const show = (title) => {
+  app.paint()
+  console.log(`\n${RULE}\n▶ ${title}\n${RULE}`)
+  const lines = app.lastLines.map(strip)
+  console.log(lines.join('\n'))
+  console.log(RULE)
+  if (lines.length !== 20) console.log(`!! 帧行数异常：${lines.length} ≠ 20`)
+}
+
+const type = (text) => {
+  for (const ch of text) app.handleKey({ type: 'text', text: ch })
+}
+
+await app.start()
+show('启动：欢迎行 + 输入行')
+
+type('你好，帮我看一下这个目录')
+show('输入中（光标在行尾）')
+
+await app.submit()
+const sessionId = fakeAgent.session.id
+
+emit('agent/assistant-stream', {
+  agent: fakeAgent,
+  frame: { type: 'chunk', chunk: { type: 'text-delta', text: '好的，我先看一眼目录结构。' } },
+})
+show('流式输出中')
+
+emit(
+  'session/event',
+  { id: sessionId },
+  { type: 'tool/call', turn: 1, step: 1, callId: 'call_1', name: 'bash', arguments: '{"command":"ls -la"}' },
+)
+show('工具调用卡')
+
+emit(
+  'session/event',
+  { id: sessionId },
+  { type: 'tool/result', turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } },
+)
+emit(
+  'session/event',
+  { id: sessionId },
+  {
+    type: 'assistant/message',
+    turn: 1,
+    step: 1,
+    message: { content: [{ type: 'text', text: '好的，我先看一眼目录结构。这里有 3 个目录。' }] },
+    usage: { inputTokens: 1024, outputTokens: 96 },
+  },
+)
+show('回合结算（带 token 用量）')
+
+const pendingApproval = emit(
+  'approval/request',
+  {
+    agent: fakeAgent,
+    toolName: 'bash',
+    callId: 'call_2',
+    displayReason: { zh: '需要执行 ls -la 来查看目录' },
+    signal: new AbortController().signal,
+  },
+  () => Promise.resolve('unavailable'),
+)
+show('审批弹窗')
+app.handleKey({ type: 'text', text: 'y' })
+console.log(`[preview] 审批结果：${await pendingApproval}`)
+
+const pendingQuestion = emit(
+  'user-questions/request',
+  {
+    agent: fakeAgent,
+    questions: [
+      {
+        id: 'q1',
+        header: '选一个目录',
+        question: '你想先看哪个？',
+        options: [{ label: 'src' }, { label: 'docs' }, { label: 'tests' }],
+      },
+    ],
+  },
+  () => Promise.resolve({ answers: [] }),
+)
+app.handleKey({ type: 'text', text: '2' })
+show('提问弹窗（已输入 2）')
+app.handleKey({ type: 'enter' })
+console.log(`[preview] 提问回答：${JSON.stringify(await pendingQuestion)}`)
+
+emit('session/event', { id: sessionId }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
+show('回合结束')
+
+app.handleKey({ type: 'up' })
+show('向上翻一屏历史（scroll=1）')
+
+await app.shutdown()
+console.log('\n[preview] 结束：终端已归还，定时器已清理')

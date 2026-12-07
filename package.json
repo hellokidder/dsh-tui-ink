@@ -1,0 +1,22 @@
+{
+  "name": "dsh-tui-ink",
+  "version": "0.0.0",
+  "private": true,
+  "description": "从零造一台终端 UI —— dsh TUI 插件实验场",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "preview": "node dev/preview.mjs",
+    "start": "sh dev/run-tui.sh",
+    "start:lab": "DSH_HOME=$PWD/.lab/home dsh --profile ink --patch $PWD/dev/patch.yml"
+  }
+}

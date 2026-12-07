@@ -1,0 +1,157 @@
+import { StringDecoder } from 'node:string_decoder'
+
+const ENTER_ALT = '\x1b[?1049h'
+const LEAVE_ALT = '\x1b[?1049l'
+const HIDE_CURSOR = '\x1b[?25l'
+const SHOW_CURSOR = '\x1b[?25h'
+
+/**
+ * 终端持有者。三件事：拿/还终端、把字节流切成人能理解按键、把字符串写出去。
+ * 全部状态都在真实进程的 stdin/stdout 上，所以 stop() 必须可重入（quit 和
+ * effect disposer 都会调它）。
+ */
+export class Terminal {
+  constructor({ onKey, onResize }) {
+    this.out = process.stdout
+    this.inp = process.stdin
+    this.onKey = onKey
+    this.onResize = onResize
+    this.decoder = new StringDecoder('utf8')
+    this.pending = ''
+    this.escTimer = null
+    this.started = false
+    this._onData = (buf) => this.feed(buf)
+    this._onResize = () => this.onResize?.()
+  }
+
+  size() {
+    return { cols: this.out.columns || 80, rows: this.out.rows || 24 }
+  }
+
+  start() {
+    if (this.started) return
+    if (!this.out.isTTY || typeof this.inp.setRawMode !== 'function') {
+      throw new Error('dsh-tui-ink 需要真实的 TTY（stdin/stdout 都是终端）才能接管屏幕')
+    }
+    this.started = true
+    this.wasRaw = this.inp.isRaw ?? false
+    this.out.write(`${ENTER_ALT}${HIDE_CURSOR}\x1b[2J\x1b[H`)
+    this.inp.setRawMode(true)
+    this.inp.resume()
+    this.inp.on('data', this._onData)
+    this.out.on('resize', this._onResize)
+  }
+
+  stop() {
+    if (!this.started) return
+    this.started = false
+    clearTimeout(this.escTimer)
+    this.inp.off('data', this._onData)
+    this.out.off('resize', this._onResize)
+    try {
+      this.inp.setRawMode(this.wasRaw ?? false)
+    } catch {}
+    this.inp.pause()
+    this.out.write(`\x1b[0m${SHOW_CURSOR}${LEAVE_ALT}`)
+  }
+
+  write(chunk) {
+    if (this.started) this.out.write(chunk)
+  }
+
+  feed(buf) {
+    this.pending += this.decoder.write(buf)
+    this.drain()
+  }
+
+  drain() {
+    while (this.pending.length > 0) {
+      const hit = parseKey(this.pending)
+      if (hit === null) {
+        // 只收到一个孤立的 ESC：raw 模式下 Esc 键本身就是一个字节，
+        // 必须等一小会儿确认后面没有序列跟着，才能当成 Esc 处理。
+        if (this.pending === '\x1b') {
+          clearTimeout(this.escTimer)
+          this.escTimer = setTimeout(() => {
+            if (this.pending === '\x1b') {
+              this.pending = ''
+              this.onKey({ type: 'escape' })
+            }
+          }, 50)
+        }
+        return
+      }
+      this.pending = this.pending.slice(hit.length)
+      if (hit.key !== undefined) this.onKey(hit.key)
+    }
+  }
+}
+
+/** 把缓冲区的开头解析成一个按键；不完整时返回 null。 */
+function parseKey(buffer) {
+  const ch = buffer[0]
+  if (ch === '\x1b') {
+    if (buffer.length === 1) return null
+    const next = buffer[1]
+    if (next === '[') {
+      // CSI：ESC [ 参数 终止字节
+      for (let i = 2; i < buffer.length; i++) {
+        const code = buffer.charCodeAt(i)
+        if (code >= 0x40 && code <= 0x7e) {
+          return { length: i + 1, key: csiKey(buffer.slice(2, i), String.fromCharCode(code)) }
+        }
+      }
+      return null
+    }
+    if (next === 'O') {
+      if (buffer.length < 3) return null
+      return { length: 3, key: { type: 'ignore' } }
+    }
+    return { length: 2, key: { type: 'escape' } }
+  }
+  switch (ch) {
+    case '\r':
+    case '\n':
+      return { length: 1, key: { type: 'enter' } }
+    case '\t':
+      return { length: 1, key: { type: 'tab' } }
+    case '\x7f':
+    case '\b':
+      return { length: 1, key: { type: 'backspace' } }
+    case '\x03':
+      return { length: 1, key: { type: 'ctrl', name: 'c' } }
+    case '\x04':
+      return { length: 1, key: { type: 'ctrl', name: 'd' } }
+    case '\x01':
+      return { length: 1, key: { type: 'ctrl', name: 'a' } }
+    case '\x05':
+      return { length: 1, key: { type: 'ctrl', name: 'e' } }
+    case '\x0b':
+      return { length: 1, key: { type: 'ctrl', name: 'k' } }
+    case '\x15':
+      return { length: 1, key: { type: 'ctrl', name: 'u' } }
+    case '\x17':
+      return { length: 1, key: { type: 'ctrl', name: 'w' } }
+    default:
+      break
+  }
+  if (ch.charCodeAt(0) < 0x20) return { length: 1, key: { type: 'ignore' } }
+  const cp = buffer.codePointAt(0)
+  const text = String.fromCodePoint(cp)
+  return { length: text.length, key: { type: 'text', text } }
+}
+
+function csiKey(params, final) {
+  if (final === 'A') return { type: 'up' }
+  if (final === 'B') return { type: 'down' }
+  if (final === 'C') return { type: 'right' }
+  if (final === 'D') return { type: 'left' }
+  if (final === 'H') return { type: 'home' }
+  if (final === 'F') return { type: 'end' }
+  if (final === '~') {
+    if (params === '3') return { type: 'delete' }
+    if (params === '5') return { type: 'pageup' }
+    if (params === '6') return { type: 'pagedown' }
+  }
+  return { type: 'ignore' }
+}
