@@ -149,10 +149,12 @@ export class WhalePlayer {
 }
 
 /**
- * 一个字符格子的物理高宽比（height / width）。Monospace 字体通常在 2.0–2.4，
- * 取决于字体和行高；算错它，鲸鱼在终端里就会被拉长或压扁。
+ * 一个字符格子的物理高宽比（height / width）。
+ * 实测值 = 行高 / 字形前进宽度，两者都以 em 计：常见 monospace 前进宽 0.5–0.6em、
+ * 行高 1.2–1.5em，所以结果是 2.0–3.0，取决于字体和终端的行距设置。
+ * 这里取本机校准值 2.6（/aspect 可随时重校，DSH_TUI_INK_CELL_ASPECT 可覆盖）。
  */
-export const DEFAULT_CELL_ASPECT = 2
+export const DEFAULT_CELL_ASPECT = 2.6
 
 /**
  * 给定可用格子，算出保持 16:9 的鲸鱼字符尺寸（最多 96×27，即源分辨率 1:1）。
