@@ -7,6 +7,7 @@
  * 所以不需要终端、不需要 API key、也不会碰你的会话。
  */
 import { InkApp } from '../src/app.js'
+import { parseKey } from '../src/term.js'
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
 const strip = (line) => line.replace(ANSI, '')
@@ -184,6 +185,22 @@ show('/aspect：校准方块（当前 2.0，方块看起来应接近正方形）
 app.entries = []
 await app.runCommand('/aspect 2.4')
 show('/aspect 2.4：同样的 20 列宽，行数从 10 变 8 —— 鲸鱼也会跟着变宽')
+
+// CSI 解析：设备回报不能被当成按键
+console.log(`[preview] CSI 6;39;15t → ${JSON.stringify(parseKey('\x1b[6;39;15t'))}`)
+console.log(`[preview] 普通字符 a → ${JSON.stringify(parseKey('a'))}`)
+
+// 自动测量：终端回 CSI 6;h;w t（字符格像素）或 4;h;w t（窗口像素）时怎么算
+app.aspectLocked = false
+app.onDeviceReport('6;39;15') // 39/15 = 2.6
+console.log(`[preview] CSI 6;39;15 → cellAspect=${app.cellAspect}`)
+app.onDeviceReport('4;1040;1600') // 1600×1040 的文本区，76 列 20 行
+console.log(`[preview] CSI 4;1040;1600 @76×20 → cellAspect=${app.cellAspect}`)
+app.onDeviceReport('6;99;1') // 4.0 之外的离群值应被忽略
+console.log(`[preview] 离群值被忽略 → cellAspect=${app.cellAspect}`)
+app.aspectLocked = true
+app.onDeviceReport('6;20;10') // 锁定后不覆盖
+console.log(`[preview] 锁定后 → cellAspect=${app.cellAspect}`)
 
 await app.shutdown()
 console.log('\n[preview] 结束：终端已归还，定时器已清理')

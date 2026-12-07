@@ -11,11 +11,12 @@ const SHOW_CURSOR = '\x1b[?25h'
  * effect disposer 都会调它）。
  */
 export class Terminal {
-  constructor({ onKey, onResize }) {
+  constructor({ onKey, onResize, onDevice }) {
     this.out = process.stdout
     this.inp = process.stdin
     this.onKey = onKey
     this.onResize = onResize
+    this.onDevice = onDevice
     this.decoder = new StringDecoder('utf8')
     this.pending = ''
     this.escTimer = null
@@ -59,6 +60,15 @@ export class Terminal {
     if (this.started) this.out.write(chunk)
   }
 
+  /**
+   * 问终端窗口和字符格的像素尺寸（xterm 的 CSI 16t / 14t），
+   * 用来算真实的字符格高宽比。终端不回应也没关系，调用方有兜底值。
+   */
+  queryMetrics() {
+    if (!this.started) return
+    this.out.write('\x1b[16t\x1b[14t')
+  }
+
   feed(buf) {
     this.pending += this.decoder.write(buf)
     this.drain()
@@ -82,13 +92,15 @@ export class Terminal {
         return
       }
       this.pending = this.pending.slice(hit.length)
-      if (hit.key !== undefined) this.onKey(hit.key)
+      if (hit.key === undefined) continue
+      if (hit.key.type === 'device') this.onDevice?.(hit.key.params)
+      else this.onKey(hit.key)
     }
   }
 }
 
 /** 把缓冲区的开头解析成一个按键；不完整时返回 null。 */
-function parseKey(buffer) {
+export function parseKey(buffer) {
   const ch = buffer[0]
   if (ch === '\x1b') {
     if (buffer.length === 1) return null
@@ -153,5 +165,7 @@ function csiKey(params, final) {
     if (params === '5') return { type: 'pageup' }
     if (params === '6') return { type: 'pagedown' }
   }
+  // CSI t 是"设备属性报告"（这里的 14t/16t 会回窗口/单元格像素尺寸），不是按键
+  if (final === 't') return { type: 'device', params }
   return { type: 'ignore' }
 }

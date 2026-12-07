@@ -58,12 +58,16 @@ export class InkApp {
     this.whaleWasActive = false
     // 终端字体不同，字符格子高宽比不同；算错了鲸鱼会被拉长
     this.cellAspect = Number(process.env.DSH_TUI_INK_CELL_ASPECT) || DEFAULT_CELL_ASPECT
+    // 显式给了环境变量或 /aspect 手调过，就别让自动测量覆盖
+    this.aspectLocked = Number(process.env.DSH_TUI_INK_CELL_ASPECT) > 0
+    this.aspectSource = this.aspectLocked ? 'env' : 'default'
     // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
     this.term =
       options.term ??
       new Terminal({
         onKey: (key) => this.handleKey(key),
         onResize: () => this.requestRender(),
+        onDevice: (params) => this.onDeviceReport(params),
       })
   }
 
@@ -71,6 +75,8 @@ export class InkApp {
 
   async start() {
     this.term.start()
+    // 问终端要像素尺寸：回了就按真实格子比例重算，不回就用默认 2.6
+    this.term.queryMetrics?.()
     this.subscribe()
     this.spinnerTimer = setInterval(() => {
       if (this.status === 'running' || this.modal !== null) {
@@ -213,10 +219,13 @@ export class InkApp {
       case 'aspect': {
         const value = Number.parseFloat(argument)
         if (Number.isFinite(value)) {
+          this.aspectLocked = true
+          this.aspectSource = 'manual'
           this.cellAspect = Math.min(4, Math.max(1.2, value))
           this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
         }
-        this.push('info', `字符格高宽比 ${this.cellAspect}（下面这个方块看上去应该是正方形；不对就 /aspect 2.2 这样调）`)
+        const source = { auto: '自动测量', env: '环境变量', manual: '手动设定', default: '默认值' }[this.aspectSource] ?? this.aspectSource
+        this.push('info', `字符格高宽比 ${this.cellAspect}（来源：${source}；下面这个方块看上去应该是正方形，不对就 /aspect 2.4 这样调）`)
         const side = 20
         const rows = Math.max(1, Math.round(side / this.cellAspect))
         for (let i = 0; i < rows; i++) this.push('info', '█'.repeat(side))
@@ -696,6 +705,36 @@ export class InkApp {
     if (options !== '') lines.push(truncateText(` ${options}`, 200))
     lines.push(truncateText(` › ${typed}`, 200))
     return lines
+  }
+
+  /**
+   * 处理终端的设备属性回报：
+   *   CSI 6 ; h ; w t —— 字符格的像素尺寸（16t，最准）
+   *   CSI 4 ; h ; w t —— 窗口文本区的像素尺寸（14t，再除以行/列数）
+   * @param params - 分号分隔的参数串。
+   */
+  onDeviceReport(params) {
+    if (this.aspectLocked) return
+    const parts = String(params).split(';').map((part) => Number.parseInt(part, 10))
+    if (parts.length < 3) return
+    const [kind, height, width] = parts
+    if (!Number.isFinite(height) || !Number.isFinite(width) || height <= 0 || width <= 0) return
+    let aspect
+    if (kind === 6) {
+      aspect = height / width
+    } else if (kind === 4) {
+      const { cols, rows } = this.term.size()
+      aspect = (height * cols) / (width * rows)
+    } else {
+      return
+    }
+    if (!Number.isFinite(aspect) || aspect < 1.2 || aspect > 4) return
+    this.cellAspect = Math.round(aspect * 100) / 100
+    this.aspectSource = 'auto'
+    this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
+    // 尺寸一变，正在播的帧会跳一下；从头再播一次就看不出来
+    if (this.whale.active) this.whale.play()
+    this.requestRender()
   }
 
   /** 把当前帧按可用空间等比缩放后贴到空白行上：有内容的地方不覆盖，效果是背景水印。 */
