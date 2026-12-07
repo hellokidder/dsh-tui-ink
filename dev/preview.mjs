@@ -168,5 +168,14 @@ show('同一帧，44×14 的终端：等比缩小而不是裁切')
 termSize.cols = 76
 termSize.rows = 20
 
+// 会话里有内容时也能播：/orca 会把正文盖上 5.7 秒
+app.entries = [
+  { kind: 'user', text: '帮我看一下这个目录' },
+  { kind: 'assistant', text: '这是会话正文，/orca 播放期间会被鲸鱼暂时盖住，播完自动恢复。' },
+]
+await app.runCommand('/orca')
+app.whale.startedAt = performance.now() - 2000
+show('/orca：正文被盖上（Esc 可打断，播完自动恢复）')
+
 await app.shutdown()
 console.log('\n[preview] 结束：终端已归还，定时器已清理')

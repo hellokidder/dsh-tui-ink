@@ -54,6 +54,8 @@ export class InkApp {
     this.lastLines = []
     this.whale = new WhalePlayer()
     this.whaleTimer = null
+    this.whaleSplash = false
+    this.whaleWasActive = false
     // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
     this.term =
       options.term ??
@@ -80,7 +82,14 @@ export class InkApp {
     // 和网页端首页一样：进来自动播一次鲸鱼跃起；/whale 可以重播
     this.whale.play()
     this.whaleTimer = setInterval(() => {
-      if (this.whale.active) this.requestRender()
+      const active = this.whale.active
+      if (active || this.whaleWasActive) this.requestRender()
+      if (active) this.whaleWasActive = true
+      else if (this.whaleWasActive) {
+        // 最后一帧：把 splash 收掉，再重绘一次，画面回到会话
+        this.whaleWasActive = false
+        this.whaleSplash = false
+      }
     }, 40)
     this.requestRender()
   }
@@ -190,7 +199,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /whale /quit')
+        this.push('info', '可用命令：/help /model /clear /new /orca /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -199,7 +208,10 @@ export class InkApp {
         this.entries = []
         this.scroll = 0
         break
+      case 'orca':
       case 'whale':
+        // 显式播放时盖住正文 5.7 秒（splash），结束自动恢复
+        this.whaleSplash = true
         this.whale.play()
         break
       case 'new':
@@ -432,6 +444,12 @@ export class InkApp {
         this.requestRender()
         return
       case 'escape':
+        if (this.whale.active) {
+          this.whale.stop()
+          this.whaleSplash = false
+          this.requestRender()
+          return
+        }
         this.input = ''
         this.cursor = 0
         this.requestRender()
@@ -678,7 +696,7 @@ export class InkApp {
     for (let i = 0; i < art.length; i++) {
       const row = top + i
       if (row < 0 || row >= bodyRows) continue
-      if (window[row] !== '') continue
+      if (window[row] !== '' && !this.whaleSplash) continue
       window[row] = ' '.repeat(left) + dim(art[i])
     }
   }

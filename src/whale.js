@@ -119,6 +119,11 @@ export class WhalePlayer {
     return this.playing && performance.now() - this.startedAt < this.durationMs
   }
 
+  /** 立刻结束播放（Esc 或命令打断时用）。 */
+  stop() {
+    this.playing = false
+  }
+
   /** 当前帧序号；不在播放时返回 -1。 */
   index() {
     if (!this.active) return -1
