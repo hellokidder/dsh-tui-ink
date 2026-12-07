@@ -1,7 +1,7 @@
 /**
- * 把首页鲸鱼的帧图集（breach-atlas.webp / .png）转成终端能直接画的 Braille 帧。
+ * 把首页鲸鱼的帧图集（breach-atlas.webp / .png）转成终端能用的位图。
  *
- *   node dev/extract-whale.mjs            # 生成 assets/whale.frames.gz
+ *   node dev/extract-whale.mjs            # 生成 assets/whale.bits.gz
  *   node dev/extract-whale.mjs --sample   # 顺便在终端预览几帧
  *
  * 图集编码（来自 @deepseek-ai/dsh-client-ui-brand-official 的 renderer.ts）：
@@ -9,16 +9,14 @@
  *   R 通道 = 圆点半径，G 通道 = 不透明度，B 通道无用。
  * 所以它本来就是一格一格的"点阵"，不是照片 —— 正好适合 Braille。
  *
- * Braille 一个字符是 2×4 个点，于是 192×108 → 96 列 × 27 行，
- * 宽高比和原图一致（96:54 ≈ 192:108）。
+ * 产物是**源分辨率**的 1bit 位图（137 × 192×108），运行时再按终端宽度
+ * 做盒式采样，所以窄终端是等比缩小而不是裁切。
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { inflateSync, deflateSync } from 'node:zlib'
+import { SOURCE, brailleLines } from '../src/whale.js'
 
 const COLUMNS = 12
-const CELL_W = 192
-const CELL_H = 108
-const FRAMES = 137
 const ALPHA_FLOOR = 24 // G/255 ≈ 0.094：低于这个值的点视为噪点
 
 // ── PNG 解码（只需 8bit RGB / RGBA，非隔行）─────────────────────────────
@@ -96,60 +94,46 @@ function decodePng(buffer) {
   return { width, height, channels, pixels }
 }
 
-// ── 帧 → Braille ────────────────────────────────────────────────────────
+// ── 帧 → 打包位图 ───────────────────────────────────────────────────────
 
-const BRAILLE_BITS = [
-  [0x01, 0x08],
-  [0x02, 0x10],
-  [0x04, 0x20],
-  [0x40, 0x80],
-]
-
-function frameToBraille(png, index, alphaFloor) {
-  const { pixels, channels, width } = png
-  const offsetX = (index % COLUMNS) * CELL_W
-  const offsetY = Math.floor(index / COLUMNS) * CELL_H
-  const rows = []
-  for (let row = 0; row < CELL_H / 4; row++) {
-    let line = ''
-    for (let col = 0; col < CELL_W / 2; col++) {
-      let bits = 0
-      for (let dy = 0; dy < 4; dy++) {
-        for (let dx = 0; dx < 2; dx++) {
-          const x = offsetX + col * 2 + dx
-          const y = offsetY + row * 4 + dy
-          const offset = (y * width + x) * channels
-          const alpha = pixels[offset + 1] // G 通道 = 不透明度
-          if (alpha >= alphaFloor) bits |= BRAILLE_BITS[dy][dx]
-        }
-      }
-      line += bits === 0 ? ' ' : String.fromCodePoint(0x2800 + bits)
-    }
-    rows.push(line)
-  }
-  return rows
-}
-
-// ── 主流程 ──────────────────────────────────────────────────────────────
-
-const pngPath = new URL('../assets/atlas.png', import.meta.url)
-const png = decodePng(readFileSync(pngPath))
-if (png.width !== CELL_W * COLUMNS || png.height !== CELL_H * Math.ceil(FRAMES / COLUMNS)) {
+const png = decodePng(readFileSync(new URL('../assets/atlas.png', import.meta.url)))
+const expectedWidth = SOURCE.width * COLUMNS
+const expectedHeight = SOURCE.height * Math.ceil(SOURCE.frames / COLUMNS)
+if (png.width !== expectedWidth || png.height !== expectedHeight) {
   throw new Error(`atlas geometry mismatch: ${png.width}×${png.height}`)
 }
 
-const frames = []
-for (let i = 0; i < FRAMES; i++) frames.push(frameToBraille(png, i, ALPHA_FLOOR))
+const ROW_BYTES = SOURCE.width / 8
+const FRAME_BYTES = ROW_BYTES * SOURCE.height
+const out = Buffer.alloc(SOURCE.frames * FRAME_BYTES)
+for (let frame = 0; frame < SOURCE.frames; frame++) {
+  const originX = (frame % COLUMNS) * SOURCE.width
+  const originY = Math.floor(frame / COLUMNS) * SOURCE.height
+  const base = frame * FRAME_BYTES
+  for (let y = 0; y < SOURCE.height; y++) {
+    for (let x = 0; x < SOURCE.width; x++) {
+      const offset = ((originY + y) * png.width + originX + x) * png.channels
+      if (png.pixels[offset + 1] >= ALPHA_FLOOR) {
+        out[base + y * ROW_BYTES + (x >> 3)] |= 0x80 >> (x & 7)
+      }
+    }
+  }
+}
 
-const json = JSON.stringify({ width: CELL_W / 2, height: CELL_H / 4, fps: 24, frames })
-const gz = deflateSync(Buffer.from(json, 'utf8'), { level: 9 })
-const outPath = new URL('../assets/whale.frames.gz', import.meta.url)
-writeFileSync(outPath, gz)
-console.log(`frames=${FRAMES} grid=${CELL_W / 2}×${CELL_H / 4} json=${(json.length / 1024).toFixed(0)}KB gz=${(gz.length / 1024).toFixed(1)}KB`)
+const gz = deflateSync(out, { level: 9 })
+writeFileSync(new URL('../assets/whale.bits.gz', import.meta.url), gz)
+console.log(
+  `frames=${SOURCE.frames} source=${SOURCE.width}×${SOURCE.height} ` +
+    `raw=${(out.length / 1024).toFixed(0)}KB gz=${(gz.length / 1024).toFixed(1)}KB`,
+)
 
 if (process.argv.includes('--sample')) {
-  for (const index of [24, 48, 72, 96]) {
-    console.log(`\n--- frame ${index} ---`)
-    console.log(frames[index].join('\n'))
+  const frame = (index, cols, rows) => {
+    const slice = out.subarray(index * FRAME_BYTES, (index + 1) * FRAME_BYTES)
+    console.log(`\n--- frame ${index} @ ${cols}×${rows} ---`)
+    console.log(brailleLines(slice, cols, rows).join('\n'))
   }
+  frame(48, 96, 27)
+  frame(48, 64, 18)
+  frame(48, 40, 11)
 }

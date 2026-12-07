@@ -2,35 +2,110 @@
  * 首页鲸鱼：把 dsh 的 breach-atlas 点阵帧图在终端里按 Braille 播放。
  *
  * 素材由 dev/extract-whale.mjs 从 @deepseek-ai/dsh-client-ui-brand-official 的
- * assets/breach-atlas.webp 转出（R=半径 G=不透明度，192×108 格 × 137 帧），
- * 这里只负责按时间轴取帧 —— 和网页端 renderer.ts 的 progress/frame 算法一致。
+ * assets/breach-atlas.webp 转出（R=半径 G=不透明度，192×108 格 × 137 帧）。
+ * 这里存的是**源分辨率的位图**，所以可以按终端宽度现算尺寸：
+ * 一个 Braille 字符是 2×4 个点，目标字符数 × (2, 4) 就是目标点阵，
+ * 再从 192×108 做盒式采样 —— 窄终端不是裁切，是等比缩小。
  */
 import { readFileSync } from 'node:fs'
 import { inflateSync } from 'node:zlib'
 
-const ATLAS = new URL('../assets/whale.frames.gz', import.meta.url)
+const ATLAS = new URL('../assets/whale.bits.gz', import.meta.url)
+
+/** 源图集几何：每帧 192×108 个格，1 bit/格，按行打包。 */
+export const SOURCE = { width: 192, height: 108, frames: 137, fps: 24 }
+const ROW_BYTES = SOURCE.width / 8
+const FRAME_BYTES = ROW_BYTES * SOURCE.height
+
+// Braille 点位：dy 行、dx 列 → 码位偏移
+const BRAILLE_BITS = [
+  [0x01, 0x08],
+  [0x02, 0x10],
+  [0x04, 0x20],
+  [0x40, 0x80],
+]
+
+const THRESHOLD = 0.32
+
+/**
+ * 把一帧位图采样成 Braille 行。
+ * @param bits - 源帧的打包位图（192×108）。
+ * @param cols - 目标字符列数（每列 2 个点）。
+ * @param rows - 目标字符行数（每行 4 个点）。
+ * @returns rows 行、每行 cols 个字符。
+ */
+export function brailleLines(bits, cols, rows) {
+  const dotW = cols * 2
+  const dotH = rows * 4
+  const xFrom = new Int32Array(dotW)
+  const xTo = new Int32Array(dotW)
+  const yFrom = new Int32Array(dotH)
+  const yTo = new Int32Array(dotH)
+  for (let i = 0; i < dotW; i++) {
+    xFrom[i] = Math.floor((i * SOURCE.width) / dotW)
+    xTo[i] = Math.max(xFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.width) / dotW))
+  }
+  for (let i = 0; i < dotH; i++) {
+    yFrom[i] = Math.floor((i * SOURCE.height) / dotH)
+    yTo[i] = Math.max(yFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.height) / dotH))
+  }
+
+  // 先按目标点阵求覆盖率，再合成为字符
+  const coverage = new Float32Array(dotW * dotH)
+  for (let ty = 0; ty < dotH; ty++) {
+    for (let tx = 0; tx < dotW; tx++) {
+      let on = 0
+      let total = 0
+      for (let y = yFrom[ty]; y < yTo[ty]; y++) {
+        const rowOffset = y * ROW_BYTES
+        for (let x = xFrom[tx]; x < xTo[tx]; x++) {
+          total++
+          if (bits[rowOffset + (x >> 3)] & (0x80 >> (x & 7))) on++
+        }
+      }
+      coverage[ty * dotW + tx] = total === 0 ? 0 : on / total
+    }
+  }
+
+  const lines = []
+  for (let row = 0; row < rows; row++) {
+    let line = ''
+    for (let col = 0; col < cols; col++) {
+      let value = 0
+      for (let dy = 0; dy < 4; dy++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const x = col * 2 + dx
+          const y = row * 4 + dy
+          if (coverage[y * dotW + x] >= THRESHOLD) value |= BRAILLE_BITS[dy][dx]
+        }
+      }
+      line += value === 0 ? ' ' : String.fromCodePoint(0x2800 + value)
+    }
+    lines.push(line)
+  }
+  return lines
+}
 
 export class WhalePlayer {
   constructor() {
-    this.frames = null
-    this.width = 0
-    this.height = 0
-    this.fps = 24
-    this.durationMs = 0
+    this.atlas = null
     this.startedAt = 0
     this.playing = false
+    this.cache = { index: -1, cols: 0, rows: 0, lines: [] }
   }
 
-  /** 首次播放时才解压图集（37KB gz → 358KB JSON，一次几毫秒）。 */
   load() {
-    if (this.frames !== null) return this
-    const atlas = JSON.parse(inflateSync(readFileSync(ATLAS)).toString('utf8'))
-    this.frames = atlas.frames
-    this.width = atlas.width
-    this.height = atlas.height
-    this.fps = atlas.fps
-    this.durationMs = (this.frames.length / this.fps) * 1000
+    if (this.atlas !== null) return this
+    const raw = inflateSync(readFileSync(ATLAS))
+    if (raw.length !== SOURCE.frames * FRAME_BYTES) {
+      throw new Error(`whale atlas size mismatch: ${raw.length} bytes`)
+    }
+    this.atlas = raw
     return this
+  }
+
+  get durationMs() {
+    return (SOURCE.frames / SOURCE.fps) * 1000
   }
 
   play() {
@@ -44,11 +119,40 @@ export class WhalePlayer {
     return this.playing && performance.now() - this.startedAt < this.durationMs
   }
 
-  /** 当前帧的 27 行 Braille；不在播放时返回 null。 */
-  current() {
-    if (!this.active) return null
+  /** 当前帧序号；不在播放时返回 -1。 */
+  index() {
+    if (!this.active) return -1
     const elapsed = (performance.now() - this.startedAt) / 1000
-    const index = Math.min(this.frames.length - 1, Math.floor(elapsed * this.fps))
-    return this.frames[index]
+    return Math.min(SOURCE.frames - 1, Math.floor(elapsed * SOURCE.fps))
   }
+
+  /**
+   * 当前帧在给定字符尺寸下的 Braille 行；不在播放返回 null。
+   * @param cols - 终端可用列数。
+   * @param rows - 终端可用行数。
+   */
+  lines(cols, rows) {
+    const index = this.index()
+    if (index < 0) return null
+    const cache = this.cache
+    if (cache.index === index && cache.cols === cols && cache.rows === rows) return cache.lines
+    const frame = this.atlas.subarray(index * FRAME_BYTES, (index + 1) * FRAME_BYTES)
+    const lines = brailleLines(frame, cols, rows)
+    this.cache = { index, cols, rows, lines }
+    return lines
+  }
+}
+
+/** 给定可用格子，算出保持 16:9 的鲸鱼字符尺寸（最多 96×27，即源分辨率 1:1）。 */
+export function fitWhale(cols, rows) {
+  const maxCols = Math.min(SOURCE.width / 2, Math.max(0, cols))
+  if (maxCols < 16 || rows < 6) return null
+  let width = Math.floor(maxCols)
+  let height = Math.round((width * SOURCE.height * 2) / SOURCE.width / 4) // = 9W/32
+  if (height > rows) {
+    height = Math.floor(rows)
+    width = Math.min(width, Math.floor((height * SOURCE.width * 4) / (SOURCE.height * 2)))
+  }
+  if (width < 16 || height < 6) return null
+  return { cols: width, rows: height }
 }

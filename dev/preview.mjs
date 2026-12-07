@@ -50,11 +50,12 @@ const emit = (name, ...args) => {
   return result
 }
 
+const termSize = { cols: 76, rows: 20 }
 const term = {
   start() {},
   stop() {},
   write() {},
-  size: () => ({ cols: 76, rows: 20 }),
+  size: () => termSize,
 }
 
 const app = new InkApp(ctx, {}, { term })
@@ -65,7 +66,7 @@ const show = (title) => {
   const lines = app.lastLines.map(strip)
   console.log(lines.join('\n'))
   console.log(RULE)
-  if (lines.length !== 20) console.log(`!! 帧行数异常：${lines.length} ≠ 20`)
+  if (lines.length !== termSize.rows) console.log(`!! 帧行数异常：${lines.length} ≠ ${termSize.rows}`)
 }
 
 const type = (text) => {
@@ -158,7 +159,14 @@ show('向上翻一屏历史（scroll=1）')
 app.entries = []
 await app.runCommand('/whale')
 app.whale.startedAt = performance.now() - 3500
-show('/whale 重播（拨到 3.5s 的一帧）')
+show('/whale 重播（播到 3.5s 的一帧，76 列）')
+
+termSize.cols = 44
+termSize.rows = 14
+show('同一帧，44×14 的终端：等比缩小而不是裁切')
+
+termSize.cols = 76
+termSize.rows = 20
 
 await app.shutdown()
 console.log('\n[preview] 结束：终端已归还，定时器已清理')

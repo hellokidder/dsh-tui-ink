@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Terminal } from './term.js'
-import { WhalePlayer } from './whale.js'
+import { WhalePlayer, fitWhale } from './whale.js'
 import {
   bold,
   cyan,
@@ -666,21 +666,20 @@ export class InkApp {
     return lines
   }
 
-  /** 把当前帧贴到空白行上：有内容的地方不覆盖，效果就是"背景水印"；窗口小时居中裁切。 */
+  /** 把当前帧按可用空间等比缩放后贴到空白行上：有内容的地方不覆盖，效果是背景水印。 */
   paintWhale(window, bodyRows, cols) {
-    const art = this.whale.current()
+    if (!this.whale.active) return
+    const size = fitWhale(cols, bodyRows)
+    if (size === null) return
+    const art = this.whale.lines(size.cols, size.rows)
     if (art === null) return
-    const srcTop = Math.max(0, Math.floor((art.length - bodyRows) / 2))
-    const srcLeft = Math.max(0, Math.floor((this.whale.width - cols) / 2))
-    const height = Math.min(art.length - srcTop, bodyRows)
-    const width = Math.min(this.whale.width - srcLeft, cols)
-    if (width <= 0 || height <= 0) return
-    const top = Math.max(0, Math.floor((bodyRows - height) / 2))
-    const left = Math.max(0, Math.floor((cols - width) / 2))
-    for (let i = 0; i < height; i++) {
+    const top = Math.max(0, Math.floor((bodyRows - size.rows) / 2))
+    const left = Math.max(0, Math.floor((cols - size.cols) / 2))
+    for (let i = 0; i < art.length; i++) {
       const row = top + i
+      if (row < 0 || row >= bodyRows) continue
       if (window[row] !== '') continue
-      window[row] = ' '.repeat(left) + dim(art[srcTop + i].slice(srcLeft, srcLeft + width))
+      window[row] = ' '.repeat(left) + dim(art[i])
     }
   }
 

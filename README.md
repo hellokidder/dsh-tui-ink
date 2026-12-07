@@ -50,10 +50,14 @@ npm run preview      # 打印「输入 → 流式 → 工具卡 → 审批 → �
 所以它本来就是点阵而不是照片。终端这边一个 Braille 字符是 2×4 个点，192×108 正好落成
 96 列 × 27 行，宽高比 96:54 = 192:108，不用拉伸。
 
+宽度是自适应的：解码产物是**源分辨率的 1bit 位图**，运行时按终端可用格子做盒式采样，
+最宽 96×27（1:1），窄了就等比缩小（比如 76 列 × 17 行 → 60×17，44×14 → 39×11），
+低于 16 列或 6 行直接不画 —— 全程不裁切。
+
 ```
 assets/breach-atlas.webp   原始图集（189KB，留着以便重新生成）
-assets/whale.frames.gz     转换后的 137 帧 Braille（37KB）
-dev/extract-whale.mjs      webp → PNG（sips）→ 像素解码 → Braille → gz
+assets/whale.bits.gz       137 帧 × 192×108 的 1bit 位图（30KB，运行时采样）
+dev/extract-whale.mjs      webp → PNG（sips）→ 像素解码 → 打包位图 → gz
 ```
 
 重新生成（只在改阈值/网格时才需要，`sips` 是 macOS 自带）：
@@ -63,6 +67,7 @@ npm run whale         # 重新生成并打印几帧预览
 ```
 
 运行时零依赖：`node:zlib` 解压 + `node:fs` 读文件，没有 native 模块、不联网。
+每帧的采样结果按 (帧号, 列, 行) 缓存，24fps 播放时不会重复计算。
 
 ## 现在的边界
 
