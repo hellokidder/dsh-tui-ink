@@ -178,6 +178,16 @@ await app.runCommand('/orca')
 app.whale.startedAt = performance.now() - 2000
 show('/orca：正文被盖上（Esc 可打断，播完自动恢复）')
 
+termSize.cols = 120
+termSize.rows = 32
+app.entries = []
+app.whale.play()
+app.whale.startedAt = performance.now() - 2000
+show('120 列终端：铺满可用宽度（114×25，放大走双线性）')
+
+termSize.cols = 76
+termSize.rows = 20
+
 app.entries = []
 await app.runCommand('/aspect')
 show('/aspect：校准方块（当前 2.0，方块看起来应接近正方形）')

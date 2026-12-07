@@ -37,33 +37,53 @@ const THRESHOLD = 0.32
 export function brailleLines(bits, cols, rows) {
   const dotW = cols * 2
   const dotH = rows * 4
-  const xFrom = new Int32Array(dotW)
-  const xTo = new Int32Array(dotW)
-  const yFrom = new Int32Array(dotH)
-  const yTo = new Int32Array(dotH)
-  for (let i = 0; i < dotW; i++) {
-    xFrom[i] = Math.floor((i * SOURCE.width) / dotW)
-    xTo[i] = Math.max(xFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.width) / dotW))
-  }
-  for (let i = 0; i < dotH; i++) {
-    yFrom[i] = Math.floor((i * SOURCE.height) / dotH)
-    yTo[i] = Math.max(yFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.height) / dotH))
-  }
-
-  // 先按目标点阵求覆盖率，再合成为字符
+  const upscale = dotW > SOURCE.width || dotH > SOURCE.height
   const coverage = new Float32Array(dotW * dotH)
-  for (let ty = 0; ty < dotH; ty++) {
-    for (let tx = 0; tx < dotW; tx++) {
-      let on = 0
-      let total = 0
-      for (let y = yFrom[ty]; y < yTo[ty]; y++) {
-        const rowOffset = y * ROW_BYTES
-        for (let x = xFrom[tx]; x < xTo[tx]; x++) {
-          total++
-          if (bits[rowOffset + (x >> 3)] & (0x80 >> (x & 7))) on++
-        }
+
+  if (upscale) {
+    // 放大时用双线性插值，避免每个源格子变成一块生硬的方块
+    for (let ty = 0; ty < dotH; ty++) {
+      const fy = ((ty + 0.5) * SOURCE.height) / dotH - 0.5
+      const y0 = Math.max(0, Math.min(SOURCE.height - 1, Math.floor(fy)))
+      const y1 = Math.min(SOURCE.height - 1, y0 + 1)
+      const dy = Math.max(0, Math.min(1, fy - Math.floor(fy)))
+      for (let tx = 0; tx < dotW; tx++) {
+        const fx = ((tx + 0.5) * SOURCE.width) / dotW - 0.5
+        const x0 = Math.max(0, Math.min(SOURCE.width - 1, Math.floor(fx)))
+        const x1 = Math.min(SOURCE.width - 1, x0 + 1)
+        const dx = Math.max(0, Math.min(1, fx - Math.floor(fx)))
+        const top = bitAt(bits, x0, y0) * (1 - dx) + bitAt(bits, x1, y0) * dx
+        const bottom = bitAt(bits, x0, y1) * (1 - dx) + bitAt(bits, x1, y1) * dx
+        coverage[ty * dotW + tx] = top * (1 - dy) + bottom * dy
       }
-      coverage[ty * dotW + tx] = total === 0 ? 0 : on / total
+    }
+  } else {
+    const xFrom = new Int32Array(dotW)
+    const xTo = new Int32Array(dotW)
+    const yFrom = new Int32Array(dotH)
+    const yTo = new Int32Array(dotH)
+    for (let i = 0; i < dotW; i++) {
+      xFrom[i] = Math.floor((i * SOURCE.width) / dotW)
+      xTo[i] = Math.max(xFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.width) / dotW))
+    }
+    for (let i = 0; i < dotH; i++) {
+      yFrom[i] = Math.floor((i * SOURCE.height) / dotH)
+      yTo[i] = Math.max(yFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.height) / dotH))
+    }
+    // 缩小时按覆盖面平均，保住细点和浪花
+    for (let ty = 0; ty < dotH; ty++) {
+      for (let tx = 0; tx < dotW; tx++) {
+        let on = 0
+        let total = 0
+        for (let y = yFrom[ty]; y < yTo[ty]; y++) {
+          const rowOffset = y * ROW_BYTES
+          for (let x = xFrom[tx]; x < xTo[tx]; x++) {
+            total++
+            if (bits[rowOffset + (x >> 3)] & (0x80 >> (x & 7))) on++
+          }
+        }
+        coverage[ty * dotW + tx] = total === 0 ? 0 : on / total
+      }
     }
   }
 
@@ -84,6 +104,11 @@ export function brailleLines(bits, cols, rows) {
     lines.push(line)
   }
   return lines
+}
+
+/** 读源位图的一个点（越界钳到边缘）。 */
+function bitAt(bits, x, y) {
+  return bits[y * ROW_BYTES + (x >> 3)] & (0x80 >> (x & 7)) ? 1 : 0
 }
 
 export class WhalePlayer {
@@ -156,6 +181,9 @@ export class WhalePlayer {
  */
 export const DEFAULT_CELL_ASPECT = 2.6
 
+/** 字符列数上限：再大也只是把点阵块放大，没有更多细节。 */
+export const MAX_COLS = 160
+
 /**
  * 给定可用格子，算出保持 16:9 的鲸鱼字符尺寸（最多 96×27，即源分辨率 1:1）。
  * @param cols - 可用列数。
@@ -163,7 +191,8 @@ export const DEFAULT_CELL_ASPECT = 2.6
  * @param aspect - 字符格高宽比；行数 = 列数 / (16:9) / aspect。
  */
 export function fitWhale(cols, rows, aspect = DEFAULT_CELL_ASPECT) {
-  const maxCols = Math.min(SOURCE.width / 2, Math.max(0, cols))
+  // 不再限制在 1:1（96 列）：宽终端里让它铺满，最多放大到 160 列
+  const maxCols = Math.min(MAX_COLS, Math.max(0, Math.floor(cols * 0.95)))
   if (maxCols < 16 || rows < 6) return null
   const ratio = SOURCE.width / SOURCE.height // 16:9
   let width = Math.floor(maxCols)
