@@ -73,7 +73,9 @@ const type = (text) => {
 }
 
 await app.start()
-show('启动：欢迎行 + 输入行')
+// 把动画拨到 2s：预览里不想等 5.7 秒才看到完整形态
+app.whale.startedAt = performance.now() - 2000
+show('启动：鲸鱼跃起（拨到 2.0s 的一帧）')
 
 type('你好，帮我看一下这个目录')
 show('输入中（光标在行尾）')
@@ -152,6 +154,11 @@ show('回合结束')
 
 app.handleKey({ type: 'up' })
 show('向上翻一屏历史（scroll=1）')
+
+app.entries = []
+await app.runCommand('/whale')
+app.whale.startedAt = performance.now() - 3500
+show('/whale 重播（拨到 3.5s 的一帧）')
 
 await app.shutdown()
 console.log('\n[preview] 结束：终端已归还，定时器已清理')

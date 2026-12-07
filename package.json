@@ -17,6 +17,7 @@
   "scripts": {
     "preview": "node dev/preview.mjs",
     "start": "sh dev/run-tui.sh",
-    "start:lab": "DSH_HOME=$PWD/.lab/home dsh --profile ink --patch $PWD/dev/patch.yml"
+    "start:lab": "DSH_HOME=$PWD/.lab/home dsh --profile ink --patch $PWD/dev/patch.yml",
+    "whale": "node dev/extract-whale.mjs --sample"
   }
 }

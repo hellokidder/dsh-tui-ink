@@ -39,7 +39,30 @@ npm run preview      # 打印「输入 → 流式 → 工具卡 → 审批 → �
 
 ## 命令
 
-`/help` `/model` `/clear` `/new` `/quit`
+`/help` `/model` `/clear` `/new` `/whale` `/quit`
+
+## 首页鲸鱼
+
+启动时（以及 `/whale`）在空白区播一次 dsh 网页版首页那只鲸鱼跃起，5.71 秒，137 帧。
+
+素材是 dsh 自带的 `@deepseek-ai/dsh-client-ui-brand-official/assets/breach-atlas.webp`：
+2304×1296 的图集，12 列 × 12 行排 137 帧，每帧 192×108 格；**R 通道存圆点半径、G 通道存不透明度**，
+所以它本来就是点阵而不是照片。终端这边一个 Braille 字符是 2×4 个点，192×108 正好落成
+96 列 × 27 行，宽高比 96:54 = 192:108，不用拉伸。
+
+```
+assets/breach-atlas.webp   原始图集（189KB，留着以便重新生成）
+assets/whale.frames.gz     转换后的 137 帧 Braille（37KB）
+dev/extract-whale.mjs      webp → PNG（sips）→ 像素解码 → Braille → gz
+```
+
+重新生成（只在改阈值/网格时才需要，`sips` 是 macOS 自带）：
+
+```sh
+npm run whale         # 重新生成并打印几帧预览
+```
+
+运行时零依赖：`node:zlib` 解压 + `node:fs` 读文件，没有 native 模块、不联网。
 
 ## 现在的边界
 
@@ -57,6 +80,7 @@ index.js          插件契约：name / inject / apply + effect disposer
 src/term.js       终端持有：alt screen、raw mode、按键解析、还原
 src/text.js       宽度/折行/配色（CJK 双宽）
 src/app.js        状态机：事件 → 条目、按键 → 调用、渲染、弹窗
+src/whale.js      鲸鱼播放器：按时间轴取帧（137 帧 / 24fps）
 cordis.patch.yml  作为 bundle 安装时用的补丁（name 写包名）
 dev/patch.yml     实验场 profile 的覆盖层（绝对路径，不改 profile）
 dev/overlay-tui.yml  真实 tui profile 的覆盖层（顺便关掉 dsh-tui 行）

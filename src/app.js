@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Terminal } from './term.js'
+import { WhalePlayer } from './whale.js'
 import {
   bold,
   cyan,
@@ -51,6 +52,8 @@ export class InkApp {
     this.disposers = []
     this.toolOpen = undefined
     this.lastLines = []
+    this.whale = new WhalePlayer()
+    this.whaleTimer = null
     // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
     this.term =
       options.term ??
@@ -74,6 +77,11 @@ export class InkApp {
     const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
     if (selection) this.modelLabel = `${selection.provider}/${selection.model}`
     this.push('info', 'dsh-tui-ink · 输入内容回车发送，Ctrl+C 取消/退出，/help 看命令')
+    // 和网页端首页一样：进来自动播一次鲸鱼跃起；/whale 可以重播
+    this.whale.play()
+    this.whaleTimer = setInterval(() => {
+      if (this.whale.active) this.requestRender()
+    }, 40)
     this.requestRender()
   }
 
@@ -109,8 +117,10 @@ export class InkApp {
   async shutdown() {
     clearTimeout(this.frameTimer)
     clearInterval(this.spinnerTimer)
+    clearInterval(this.whaleTimer)
     this.frameTimer = null
     this.spinnerTimer = null
+    this.whaleTimer = null
     this.resolveModal('cancelled')
     for (const off of this.disposers.splice(0)) {
       try {
@@ -180,7 +190,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /quit')
+        this.push('info', '可用命令：/help /model /clear /new /whale /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -188,6 +198,9 @@ export class InkApp {
       case 'clear':
         this.entries = []
         this.scroll = 0
+        break
+      case 'whale':
+        this.whale.play()
         break
       case 'new':
         await this.resetAgent()
@@ -572,6 +585,7 @@ export class InkApp {
     const end = body.length - this.scroll
     const window = body.slice(Math.max(0, end - bodyRows), end)
     while (window.length < bodyRows) window.unshift('')
+    this.paintWhale(window, bodyRows, cols)
 
     const lines = [truncateText(this.headerText(), cols), ...window]
     if (this.modal === null) {
@@ -650,6 +664,24 @@ export class InkApp {
     if (options !== '') lines.push(truncateText(` ${options}`, 200))
     lines.push(truncateText(` › ${typed}`, 200))
     return lines
+  }
+
+  /** 把当前帧贴到空白行上：有内容的地方不覆盖，效果就是"背景水印"；窗口小时居中裁切。 */
+  paintWhale(window, bodyRows, cols) {
+    const art = this.whale.current()
+    if (art === null) return
+    const srcTop = Math.max(0, Math.floor((art.length - bodyRows) / 2))
+    const srcLeft = Math.max(0, Math.floor((this.whale.width - cols) / 2))
+    const height = Math.min(art.length - srcTop, bodyRows)
+    const width = Math.min(this.whale.width - srcLeft, cols)
+    if (width <= 0 || height <= 0) return
+    const top = Math.max(0, Math.floor((bodyRows - height) / 2))
+    const left = Math.max(0, Math.floor((cols - width) / 2))
+    for (let i = 0; i < height; i++) {
+      const row = top + i
+      if (window[row] !== '') continue
+      window[row] = ' '.repeat(left) + dim(art[srcTop + i].slice(srcLeft, srcLeft + width))
+    }
   }
 
   bodyLines(cols) {
