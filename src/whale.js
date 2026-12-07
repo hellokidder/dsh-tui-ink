@@ -34,14 +34,10 @@ const THRESHOLD = 0.32
  * @param rows - 目标字符行数（每行 4 个点）。
  * @returns rows 行、每行 cols 个字符。
  */
-export function brailleLines(bits, cols, rows) {
-  const dotW = cols * 2
-  const dotH = rows * 4
-  const upscale = dotW > SOURCE.width || dotH > SOURCE.height
+/** 逐点的覆盖率：缩小时盒式平均，放大时双线性插值。 */
+function coverageGrid(bits, dotW, dotH) {
   const coverage = new Float32Array(dotW * dotH)
-
-  if (upscale) {
-    // 放大时用双线性插值，避免每个源格子变成一块生硬的方块
+  if (dotW > SOURCE.width || dotH > SOURCE.height) {
     for (let ty = 0; ty < dotH; ty++) {
       const fy = ((ty + 0.5) * SOURCE.height) / dotH - 0.5
       const y0 = Math.max(0, Math.min(SOURCE.height - 1, Math.floor(fy)))
@@ -57,36 +53,116 @@ export function brailleLines(bits, cols, rows) {
         coverage[ty * dotW + tx] = top * (1 - dy) + bottom * dy
       }
     }
-  } else {
-    const xFrom = new Int32Array(dotW)
-    const xTo = new Int32Array(dotW)
-    const yFrom = new Int32Array(dotH)
-    const yTo = new Int32Array(dotH)
-    for (let i = 0; i < dotW; i++) {
-      xFrom[i] = Math.floor((i * SOURCE.width) / dotW)
-      xTo[i] = Math.max(xFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.width) / dotW))
-    }
-    for (let i = 0; i < dotH; i++) {
-      yFrom[i] = Math.floor((i * SOURCE.height) / dotH)
-      yTo[i] = Math.max(yFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.height) / dotH))
-    }
-    // 缩小时按覆盖面平均，保住细点和浪花
-    for (let ty = 0; ty < dotH; ty++) {
-      for (let tx = 0; tx < dotW; tx++) {
-        let on = 0
-        let total = 0
-        for (let y = yFrom[ty]; y < yTo[ty]; y++) {
-          const rowOffset = y * ROW_BYTES
-          for (let x = xFrom[tx]; x < xTo[tx]; x++) {
-            total++
-            if (bits[rowOffset + (x >> 3)] & (0x80 >> (x & 7))) on++
-          }
+    return coverage
+  }
+  const xFrom = new Int32Array(dotW)
+  const xTo = new Int32Array(dotW)
+  const yFrom = new Int32Array(dotH)
+  const yTo = new Int32Array(dotH)
+  for (let i = 0; i < dotW; i++) {
+    xFrom[i] = Math.floor((i * SOURCE.width) / dotW)
+    xTo[i] = Math.max(xFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.width) / dotW))
+  }
+  for (let i = 0; i < dotH; i++) {
+    yFrom[i] = Math.floor((i * SOURCE.height) / dotH)
+    yTo[i] = Math.max(yFrom[i] + 1, Math.ceil(((i + 1) * SOURCE.height) / dotH))
+  }
+  for (let ty = 0; ty < dotH; ty++) {
+    for (let tx = 0; tx < dotW; tx++) {
+      let on = 0
+      let total = 0
+      for (let y = yFrom[ty]; y < yTo[ty]; y++) {
+        const rowOffset = y * ROW_BYTES
+        for (let x = xFrom[tx]; x < xTo[tx]; x++) {
+          total++
+          if (bits[rowOffset + (x >> 3)] & (0x80 >> (x & 7))) on++
         }
-        coverage[ty * dotW + tx] = total === 0 ? 0 : on / total
       }
+      coverage[ty * dotW + tx] = total === 0 ? 0 : on / total
     }
   }
+  return coverage
+}
 
+/** 四象限块：2×2 子格 → 一个字符。 */
+const QUAD = {
+  1: '▘', 2: '▝', 4: '▖', 8: '▗',
+  3: '▀', 12: '▄', 5: '▌', 10: '▐',
+  13: '▙', 7: '▛', 14: '▜', 11: '▟',
+  6: '▚', 9: '▞', 15: '█',
+}
+
+/** 字符画密度梯度（从空到实）。 */
+const ASCII = [' ', '·', ':', '-', '=', '+', '*', '#', '%', '@']
+
+/** 可选的填充方式。 */
+export const FILLS = ['braille', 'quad', 'half', 'ascii']
+
+/**
+ * 把一帧位图渲染成字符行。
+ * @param bits - 源帧的打包位图（192×108）。
+ * @param cols - 目标字符列数。
+ * @param rows - 目标字符行数。
+ * @param fill - 填充方式：braille（2×4 点）、quad（2×2 象限块）、half（上下半块）、ascii（密度梯度）。
+ * @returns rows 行、每行 cols 个字符。
+ */
+export function renderLines(bits, cols, rows, fill = 'braille') {
+  if (fill === 'quad') {
+    const dotW = cols * 2
+    const dotH = rows * 2
+    const coverage = coverageGrid(bits, dotW, dotH)
+    const lines = []
+    for (let row = 0; row < rows; row++) {
+      let line = ''
+      for (let col = 0; col < cols; col++) {
+        let value = 0
+        if (coverage[(row * 2) * dotW + col * 2] >= 0.35) value |= 1
+        if (coverage[(row * 2) * dotW + col * 2 + 1] >= 0.35) value |= 2
+        if (coverage[(row * 2 + 1) * dotW + col * 2] >= 0.35) value |= 4
+        if (coverage[(row * 2 + 1) * dotW + col * 2 + 1] >= 0.35) value |= 8
+        line += QUAD[value] ?? ' '
+      }
+      lines.push(line)
+    }
+    return lines
+  }
+
+  if (fill === 'half') {
+    const dotW = cols
+    const dotH = rows * 2
+    const coverage = coverageGrid(bits, dotW, dotH)
+    const lines = []
+    for (let row = 0; row < rows; row++) {
+      let line = ''
+      for (let col = 0; col < cols; col++) {
+        const top = coverage[(row * 2) * dotW + col] >= 0.4
+        const bottom = coverage[(row * 2 + 1) * dotW + col] >= 0.4
+        line += top && bottom ? '█' : top ? '▀' : bottom ? '▄' : ' '
+      }
+      lines.push(line)
+    }
+    return lines
+  }
+
+  if (fill === 'ascii') {
+    const coverage = coverageGrid(bits, cols, rows)
+    const lines = []
+    for (let row = 0; row < rows; row++) {
+      let line = ''
+      for (let col = 0; col < cols; col++) {
+        const value = coverage[row * cols + col]
+        const index = Math.min(ASCII.length - 1, Math.floor(Math.sqrt(value) * ASCII.length))
+        line += ASCII[index]
+      }
+      lines.push(line)
+    }
+    return lines
+  }
+
+  // braille：2×4 个点一个字符，细节最多
+  const dotW = cols * 2
+  const dotH = rows * 4
+  const coverage = coverageGrid(bits, dotW, dotH)
   const lines = []
   for (let row = 0; row < rows; row++) {
     let line = ''
@@ -104,6 +180,11 @@ export function brailleLines(bits, cols, rows) {
     lines.push(line)
   }
   return lines
+}
+
+/** 兼容旧调用点：默认 Braille。 */
+export function brailleLines(bits, cols, rows) {
+  return renderLines(bits, cols, rows, 'braille')
 }
 
 /** 读源位图的一个点（越界钳到边缘）。 */
@@ -161,14 +242,16 @@ export class WhalePlayer {
    * @param cols - 终端可用列数。
    * @param rows - 终端可用行数。
    */
-  lines(cols, rows) {
+  lines(cols, rows, fill = 'braille') {
     const index = this.index()
     if (index < 0) return null
     const cache = this.cache
-    if (cache.index === index && cache.cols === cols && cache.rows === rows) return cache.lines
+    if (cache.index === index && cache.cols === cols && cache.rows === rows && cache.fill === fill) {
+      return cache.lines
+    }
     const frame = this.atlas.subarray(index * FRAME_BYTES, (index + 1) * FRAME_BYTES)
-    const lines = brailleLines(frame, cols, rows)
-    this.cache = { index, cols, rows, lines }
+    const lines = renderLines(frame, cols, rows, fill)
+    this.cache = { index, cols, rows, fill, lines }
     return lines
   }
 }

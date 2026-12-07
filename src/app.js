@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Terminal } from './term.js'
-import { DEFAULT_CELL_ASPECT, WhalePlayer, fitWhale } from './whale.js'
+import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
 import {
   bold,
   cyan,
@@ -61,6 +61,8 @@ export class InkApp {
     // 显式给了环境变量或 /aspect 手调过，就别让自动测量覆盖
     this.aspectLocked = Number(process.env.DSH_TUI_INK_CELL_ASPECT) > 0
     this.aspectSource = this.aspectLocked ? 'env' : 'default'
+    const envFill = process.env.DSH_TUI_INK_WHALE_FILL
+    this.whaleFill = FILLS.includes(envFill) ? envFill : 'braille'
     // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
     this.term =
       options.term ??
@@ -207,7 +209,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /orca /aspect /quit')
+        this.push('info', '可用命令：/help /model /clear /new /orca /aspect /fill /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -216,6 +218,18 @@ export class InkApp {
         this.entries = []
         this.scroll = 0
         break
+      case 'fill': {
+        if (argument !== '') {
+          if (!FILLS.includes(argument)) {
+            this.push('error', `不认识的填充方式：${argument}（可选：${FILLS.join(' / ')}）`)
+            break
+          }
+          this.whaleFill = argument
+          this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
+        }
+        this.push('info', `当前填充：${this.whaleFill}（可选：${FILLS.join(' / ')}；/fill quad 这样切换）`)
+        break
+      }
       case 'aspect': {
         const value = Number.parseFloat(argument)
         if (Number.isFinite(value)) {
@@ -742,7 +756,7 @@ export class InkApp {
     if (!this.whale.active) return
     const size = fitWhale(cols, bodyRows, this.cellAspect)
     if (size === null) return
-    const art = this.whale.lines(size.cols, size.rows)
+    const art = this.whale.lines(size.cols, size.rows, this.whaleFill)
     if (art === null) return
     const top = Math.max(0, Math.floor((bodyRows - size.rows) / 2))
     const left = Math.max(0, Math.floor((cols - size.cols) / 2))
