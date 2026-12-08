@@ -19,6 +19,7 @@ const services = {
     currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' }),
   },
   sessions: { flush: async () => true },
+  tokenMeter: { contextPressure: () => ({ pressureTokens: 12345, contextWindow: 1048576 }) },
   appExit: (code) => console.log(`[preview] appExit(${code})`),
 }
 
@@ -75,6 +76,7 @@ const type = (text) => {
 }
 
 await app.start()
+await new Promise((resolve) => setTimeout(resolve, 300)) // 等 git 状态回调
 // 把动画拨到 2s：预览里不想等 5.7 秒才看到完整形态
 app.whale.startedAt = performance.now() - 2000
 show('启动：鲸鱼跃起（拨到 2.0s 的一帧）')

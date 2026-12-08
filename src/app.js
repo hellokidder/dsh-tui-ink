@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { appendFileSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Terminal } from './term.js'
@@ -58,6 +59,9 @@ export class InkApp {
     this.disposers = []
     this.toolOpen = undefined
     this.toolEntries = new Map()
+    this.git = null
+    this.gitTimer = null
+    this.contextCache = { at: 0, value: null }
     this.lastLines = []
     this.whale = new WhalePlayer()
     this.whaleTimer = null
@@ -104,8 +108,9 @@ export class InkApp {
     } catch {
       // 读不到就保持"未知"：这只是诊断信息
     }
-    this.push('info', `dsh-tui-ink · build ${build} · 输入内容回车发送，Ctrl+C 取消/退出，/help 看命令`)
+    this.push('info', `dsh-tui-ink · build ${build} · /help 看命令 · Ctrl+C 退出`)
     // 和网页端首页一样：进来自动播一次鲸鱼跃起；/whale 可以重播
+    this.refreshGit()
     this.whale.play()
     this.whaleTimer = setInterval(() => {
       const active = this.whale.active
@@ -187,6 +192,7 @@ export class InkApp {
     })
     this.agent = this.handle.agent
     this.session = this.agent.session
+    this.refreshGit()
     return this.agent
   }
 
@@ -362,6 +368,7 @@ export class InkApp {
         this.status = 'idle'
         this.current = null
         this.pushTurnEnd(data.reason)
+        this.refreshGit()
         this.requestRender()
         break
       default:
@@ -659,7 +666,7 @@ export class InkApp {
     const { cols, rows } = this.term.size()
     const modalLines = this.modal === null ? [] : this.modalText()
     const inputLines = this.modal === null ? 1 : modalLines.length
-    const bodyRows = Math.max(1, rows - 2 - inputLines)
+    const bodyRows = Math.max(1, rows - 3 - inputLines)
     const body = this.bodyLines(cols)
     const maxScroll = Math.max(0, body.length - bodyRows)
     this.scroll = Math.min(Math.max(0, this.scroll), maxScroll)
@@ -668,7 +675,7 @@ export class InkApp {
     while (window.length < bodyRows) window.unshift('')
     this.paintWhale(window, bodyRows, cols)
 
-    const lines = [truncateText(this.headerText(), cols), ...window]
+    const lines = [truncateText(this.headerText(), cols), ...window, this.statusLine(cols)]
     if (this.modal === null) {
       lines.push(this.inputText(cols))
     } else {
@@ -684,7 +691,7 @@ export class InkApp {
     }
     frame += `\x1b[${clipped.length + 1};1H\x1b[J\x1b[?2026l`
     if (this.modal === null) {
-      const row = 1 + bodyRows
+      const row = 2 + bodyRows
       const before = this.input.slice(0, this.cursor)
       // 行首固定是 " › "（3 格），光标落在下一个字符的位置上
       const col = 4 + textWidth(before)
@@ -712,12 +719,7 @@ export class InkApp {
         : this.modal.type === 'approval'
           ? 'y 允许 · n 拒绝 · Esc 取消'
           : '输入序号回车 · Esc 跳过'
-    const usage =
-      this.usage.input + this.usage.output > 0
-        ? ` ${dim(`↑${this.usage.input} ↓${this.usage.output}`)}`
-        : ''
-    if (textWidth(hints) + textWidth(usage) + 2 > cols) return ` ${dim(hints)}`
-    return ` ${dim(hints)}${usage}`
+    return ` ${dim(hints)}`
   }
 
   inputText(cols) {
@@ -794,6 +796,71 @@ export class InkApp {
     }
   }
 
+  /** 当前会话的工作目录：优先用会话记录的 cwd，还没建会话时用进程 cwd。 */
+  currentCwd() {
+    const session = this.session ?? this.agent?.session
+    const cwd = session?.header?.cwd
+    return typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd()
+  }
+
+  /** 异步刷新 git 分支/脏标记（每次最多一次，120ms 去抖）。 */
+  refreshGit() {
+    if (this.gitTimer !== null) return
+    this.gitTimer = setTimeout(() => {
+      this.gitTimer = null
+      execFile('git', ['-C', this.currentCwd(), 'status', '--porcelain', '--branch'], { timeout: 2000 }, (error, stdout) => {
+        if (this.quitting) return
+        if (error) {
+          this.git = null
+          this.requestRender()
+          return
+        }
+        const [head = '', ...rest] = stdout.split('\n')
+        const match = /^## ([^.\s]+)/.exec(head)
+        this.git = match === null ? null : { branch: match[1], dirty: rest.some((line) => line.trim() !== '') }
+        this.requestRender()
+      })
+    }, 120)
+  }
+
+  /** 上下文占用：token-meter 的投影（有就显示，没有就不显示）。 */
+  contextInfo() {
+    const now = Date.now()
+    if (now - this.contextCache.at < 500) return this.contextCache.value
+    let value = null
+    const session = this.session ?? this.agent?.session
+    const meter = this.ctx.get('tokenMeter')
+    if (session !== undefined && session !== null && meter !== undefined) {
+      try {
+        const pressure = meter.contextPressure(session)
+        const used = pressure?.pressureTokens
+        const window = pressure?.contextWindow
+        if (Number.isFinite(used) && Number.isFinite(window) && window > 0) value = { used, window }
+      } catch {
+        // 投影还没就绪时不影响状态行
+      }
+    }
+    // 只缓存"有值"的结果：还没产生用量时每帧重算，代价很小
+    this.contextCache = value === null ? { at: 0, value: null } : { at: now, value }
+    return value
+  }
+
+  /** 输入框上方的状态行：项目 · 分支 · 上下文占用。 */
+  statusLine(cols) {
+    const cwd = this.currentCwd()
+    const name = cwd.split('/').filter((part) => part !== '').pop() ?? cwd
+    const parts = [`≫ ${name}`]
+    if (this.git !== null) parts.push(`${this.git.branch}${this.git.dirty ? '*' : ''}`)
+    const context = this.contextInfo()
+    if (context !== null) {
+      const percent = Math.round((context.used / context.window) * 100)
+      parts.push(`ctx ${formatTokens(context.used)}/${formatTokens(context.window)} ${percent}%`)
+    } else if (this.usage.input + this.usage.output > 0) {
+      parts.push(`↑${formatTokens(this.usage.input)} ↓${formatTokens(this.usage.output)}`)
+    }
+    return dim(truncateText(` ${parts.join('  ·  ')}`, cols))
+  }
+
   bodyLines(cols) {
     const width = Math.max(4, cols - 3)
     const out = []
@@ -823,6 +890,13 @@ export class InkApp {
     if (typeof exit === 'function') exit(code)
     else process.exitCode = code
   }
+}
+
+function formatTokens(value) {
+  if (!Number.isFinite(value)) return '?'
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`
+  return String(value)
 }
 
 function deepFreeze(value) {
