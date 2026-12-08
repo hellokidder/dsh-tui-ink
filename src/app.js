@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { appendFileSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Terminal } from './term.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
@@ -19,6 +19,9 @@ import {
 
 const MAX_ENTRIES = 3000
 const SELF = fileURLToPath(import.meta.url)
+// DSH_TUI_INK_DEBUG=1 时把收到的每个事件类型和载荷字段名追加到日志，
+// 用来核对"这个事件到底长什么样"，不用靠猜。
+const DEBUG_LOG = process.env.DSH_TUI_INK_DEBUG_LOG ?? '/tmp/dsh-tui-ink-events.log'
 const SHOW_CURSOR = '\x1b[?25h'
 const HIDE_CURSOR = '\x1b[?25l'
 
@@ -312,6 +315,13 @@ export class InkApp {
   onEvent(event) {
     // 会话事件的载荷在 event.data 里（SessionEvent = { type, seq, time, data }）
     const data = event.data
+    if (process.env.DSH_TUI_INK_DEBUG === '1') {
+      try {
+        appendFileSync(DEBUG_LOG, `${new Date().toISOString()} ${event.type} ${JSON.stringify(Object.keys(data ?? {}))}\n`)
+      } catch {
+        // 调试日志写不进去不影响 UI
+      }
+    }
     if (data === undefined) return
     switch (event.type) {
       case 'turn/start':
