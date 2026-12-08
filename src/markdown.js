@@ -18,7 +18,7 @@ const STYLE_CODES = {
   bold: BOLD,
   italic: ITALIC,
   underline: UNDERLINE,
-  code: REVERSE,
+  code: DIM,
   dim: DIM,
 }
 
@@ -148,8 +148,8 @@ function inlineSegments(tokens, inherited = []) {
         segments.push(seg(token.text, ...inherited, 'code'))
         break
       case 'link':
+        // 只显示链接文字，地址不占版面（需要时用 /link 打开不可见地址的说明再议）
         segments.push(...inlineSegments(token.tokens, [...inherited, 'underline']))
-        if (token.href !== token.text) segments.push(seg(` (${token.href})`, ...inherited, 'dim'))
         break
       case 'image':
         segments.push(seg(`[图片 ${token.text ?? ''}]`, ...inherited, 'dim'))
@@ -166,35 +166,76 @@ function inlineSegments(tokens, inherited = []) {
   return segments
 }
 
-/** 表格：按可见宽度对齐，超宽时按比例裁剪。 */
+/** 去掉 ANSI 后的可见宽度。 */
+function visibleWidth(text) {
+  let width = 0
+  for (const ch of text.replace(/\x1b\[[0-9;]*m/g, '')) width += charWidth(ch.codePointAt(0))
+  return width
+}
+
+/** 按列宽对齐一个单元格（已含 ANSI 样式）。 */
+function padCell(text, target, align) {
+  const space = Math.max(0, target - visibleWidth(text))
+  if (align === 'center') {
+    const left = Math.floor(space / 2)
+    return `${' '.repeat(left)}${text}${' '.repeat(space - left)}`
+  }
+  if (align === 'right') return `${' '.repeat(space)}${text}`
+  return `${text}${' '.repeat(space)}`
+}
+
+/** 表格：边框 + 对齐；超宽时优先压缩最宽的列。 */
 function renderTable(token, width) {
-  const columns = token.header.length
-  const rows = [token.header.map((cell) => inlineSegments(cell.tokens)), ...token.rows.map((row) => row.map((cell) => inlineSegments(cell.tokens)))]
+  const align = Array.isArray(token.align) ? token.align : []
+  const header = token.header.map((cell) => inlineSegments(cell.tokens))
+  const rows = token.rows.map((row) => row.map((cell) => inlineSegments(cell.tokens)))
+  const columns = header.length
   const plain = (segments) => segments.map((part) => part.text).join('')
+  const cellWidth = (segments) => visibleWidth(plain(segments))
+
   const widths = new Array(columns).fill(3)
-  for (const row of rows) {
-    for (let i = 0; i < columns; i++) {
-      widths[i] = Math.max(widths[i], [...plain(row[i] ?? [])].reduce((sum, ch) => sum + charWidth(ch.codePointAt(0)), 0))
+  for (const row of [header, ...rows]) {
+    for (let i = 0; i < columns; i++) widths[i] = Math.max(widths[i], cellWidth(row[i] ?? []))
+  }
+
+  // 边框占 (columns+1) 个字符 + 每列左右各一个空格
+  const overhead = columns + 1 + columns * 2
+  let budget = width - overhead
+  if (budget >= columns * 3) {
+    while (widths.reduce((sum, value) => sum + value, 0) > budget) {
+      const widest = Math.max(...widths)
+      if (widest <= 3) break
+      widths[widths.indexOf(widest)] -= 1
     }
   }
-  const separator = 1
-  const total = widths.reduce((sum, w) => sum + w, 0) + separator * (columns - 1)
-  if (total > width) {
-    const scale = (width - separator * (columns - 1)) / widths.reduce((sum, w) => sum + w, 0)
-    for (let i = 0; i < columns; i++) widths[i] = Math.max(3, Math.floor(widths[i] * scale))
+
+  const border = (left, middle, right) => dim(`${left}${widths.map((w) => '─'.repeat(w + 2)).join(middle)}${right}`)
+  const row = (cells, bold) => {
+    const parts = cells.map((cell, index) => {
+      const text = clipLine(cell.map(styled).join(''), widths[index])
+      const padded = padCell(text, widths[index], align[index])
+      return bold ? `${BOLD}${padded}${RESET}` : padded
+    })
+    return `${dim('│')}${parts.map((part) => ` ${part} `).join(dim('│'))}${dim('│')}`
   }
-  const pad = (text, target) => {
-    let visible = 0
-    for (const ch of text) visible += charWidth(ch.codePointAt(0))
-    return `${text}${' '.repeat(Math.max(0, target - visible))}`
+
+  if (budget < columns * 3) {
+    // 太窄放不下边框：退化成“表头: 值”的行
+    const lines = []
+    for (const cells of rows) {
+      const pairs = cells.map((cell, index) => `${plain(header[index] ?? [])}: ${plain(cell)}`)
+      lines.push(...wrapSegments([seg(pairs.join('  '))], width))
+    }
+    return lines
   }
-  const lines = []
-  rows.forEach((row, index) => {
-    const cells = row.map((cell, i) => pad(clipLine(cell.map(styled).join(''), widths[i]), widths[i]))
-    lines.push(index === 0 ? `${BOLD}${cells.join(' ')}${RESET}` : cells.join(' '))
-    if (index === 0) lines.push(dim(widths.map((w) => '─'.repeat(w)).join(' ')))
-  })
-  return lines
+
+  return [
+    border('┌', '┬', '┐'),
+    row(header, true),
+    border('├', '┼', '┤'),
+    ...rows.map((cells) => row(cells, false)),
+    border('└', '┴', '┘'),
+  ]
 }
 
 /**
