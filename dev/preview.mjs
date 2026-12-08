@@ -228,7 +228,14 @@ services.sessionQuery = {
       {
         type: 'assistant/message',
         data: {
-          message: { content: [{ type: 'text', text: '上次的回答，带一个工具调用。' }] },
+          message: {
+            content: [
+              {
+                type: 'text',
+                text: '## 上次的回答\n\n结论是 **三个**：\n\n- `resume` 恢复会话\n- `reload` 热重载\n\n\`\`\`sh\n/reload\n\`\`\`\n',
+              },
+            ],
+          },
           usage: { inputTokens: 900, outputTokens: 42 },
         },
       },

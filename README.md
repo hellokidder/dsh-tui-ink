@@ -156,6 +156,21 @@ dev/preview.mjs   无 TTY 预览 / 渲染回归
 dev/run-tui.sh    一键启动
 ```
 
+## Markdown 渲染
+
+模型回复按 Markdown 渲染（`src/markdown.js`，解析用 `marked` 的 AST，折行和配色自己算）：
+
+- 标题（h1/h2 青色 + 下划线）、段落、**加粗**、*斜体*、~~删除线~~
+- 行内代码（反显）、链接（下划线 + 灰 URL）、列表（有序/无序/嵌套）、引用块
+- 代码块（灰底缩进）、表格（按可见宽度对齐）、分隔线
+
+流式输出时逐帧重绘，靠 `text + 宽度` 缓存避免重复解析。没有语法高亮、图片和 HTML 渲染。
+
+```sh
+npm run md            # 打印一段混合样例看效果
+npm run preview       # 预览里 /resume 那帧带 Markdown 回答
+```
+
 ## 位图鲸鱼（图形协议）
 
 字符画有天花板；`assets/whale.frames.png.gz` 是 137 帧光栅化后的真位图（768×432，中灰 + alpha，

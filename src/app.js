@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Terminal } from './term.js'
+import { renderMarkdown } from './markdown.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
 import {
   bold,
@@ -454,7 +455,7 @@ export class InkApp {
       }
       case 'assistant/message': {
         const text = extractText(data.message)
-        if (text !== '') this.push('assistant', text)
+        if (text !== '') this.push('assistant', text, { markdown: true })
         if (data.usage) {
           this.usage.input += data.usage.inputTokens ?? 0
           this.usage.output += data.usage.outputTokens ?? 0
@@ -488,7 +489,7 @@ export class InkApp {
       const chunk = frame.chunk
       if (chunk?.type !== 'text-delta' || !chunk.text) return
       if (this.current === null) {
-        this.current = { kind: 'assistant', text: '', streaming: true }
+        this.current = { kind: 'assistant', text: '', streaming: true, markdown: true }
         this.entries.push(this.current)
         this.trimEntries()
       }
@@ -520,7 +521,7 @@ export class InkApp {
           this.current.streaming = false
           this.current = null
         } else if (text !== '') {
-          this.push('assistant', text)
+          this.push('assistant', text, { markdown: true })
         }
         if (data.usage) {
           this.usage.input += data.usage.inputTokens ?? 0
@@ -831,8 +832,8 @@ export class InkApp {
     }, 24)
   }
 
-  push(kind, text) {
-    this.entries.push({ kind, text })
+  push(kind, text, options = {}) {
+    this.entries.push({ kind, text, ...options })
     this.trimEntries()
   }
 
@@ -975,6 +976,16 @@ export class InkApp {
     }
   }
 
+  /** 渲染（并缓存）一条 assistant 消息的 Markdown：流式时每帧文本都变，只在变化时重解析。 */
+  renderedMarkdown(entry, width) {
+    if (entry.markdownCache !== undefined && entry.markdownCache.text === entry.text && entry.markdownCache.width === width) {
+      return entry.markdownCache.lines
+    }
+    const lines = renderMarkdown(entry.text, width)
+    entry.markdownCache = { text: entry.text, width, lines }
+    return lines
+  }
+
   /** 当前会话的工作目录：优先用会话记录的 cwd，还没建会话时用进程 cwd。 */
   currentCwd() {
     const session = this.session ?? this.agent?.session
@@ -1052,6 +1063,10 @@ export class InkApp {
             : entry.kind === 'tool' || entry.kind === 'tool-done'
               ? ` ${dim('·')} `
               : '   '
+      if (entry.kind === 'assistant' && entry.markdown) {
+        for (const line of this.renderedMarkdown(entry, width)) out.push(`${prefix}${line}`)
+        continue
+      }
       const text = entry.kind === 'error' ? red(entry.text) : entry.kind === 'info' ? dim(entry.text) : entry.text
       const wrapped = wrapText(text, width)
       for (let i = 0; i < wrapped.length; i++) {
