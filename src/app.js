@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { Terminal } from './term.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
 import {
@@ -16,6 +18,7 @@ import {
 } from './text.js'
 
 const MAX_ENTRIES = 3000
+const SELF = fileURLToPath(import.meta.url)
 const SHOW_CURSOR = '\x1b[?25h'
 const HIDE_CURSOR = '\x1b[?25l'
 
@@ -89,7 +92,16 @@ export class InkApp {
     }, 160)
     const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
     if (selection) this.modelLabel = `${selection.provider}/${selection.model}`
-    this.push('info', 'dsh-tui-ink · 输入内容回车发送，Ctrl+C 取消/退出，/help 看命令')
+    // 欢迎行带上源码的修改时间：一眼就能看出跑的是不是最新代码
+    let build = '未知'
+    try {
+      const mtime = statSync(SELF).mtime
+      const pad = (value) => String(value).padStart(2, '0')
+      build = `${pad(mtime.getMonth() + 1)}-${pad(mtime.getDate())} ${pad(mtime.getHours())}:${pad(mtime.getMinutes())}`
+    } catch {
+      // 读不到就保持"未知"：这只是诊断信息
+    }
+    this.push('info', `dsh-tui-ink · build ${build} · 输入内容回车发送，Ctrl+C 取消/退出，/help 看命令`)
     // 和网页端首页一样：进来自动播一次鲸鱼跃起；/whale 可以重播
     this.whale.play()
     this.whaleTimer = setInterval(() => {
