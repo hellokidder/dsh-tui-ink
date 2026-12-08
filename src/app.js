@@ -51,6 +51,7 @@ export class InkApp {
     this.spinnerFrame = 0
     this.disposers = []
     this.toolOpen = undefined
+    this.toolEntries = new Map()
     this.lastLines = []
     this.whale = new WhalePlayer()
     this.whaleTimer = null
@@ -821,6 +822,7 @@ function extractText(message) {
 
 
 function formatArguments(raw) {
+  if (raw === undefined || raw === null || raw === '') return ''
   try {
     const parsed = JSON.parse(raw)
     const preferred = ['command', 'path', 'file_path', 'pattern', 'query', 'url', 'prompt', 'description']

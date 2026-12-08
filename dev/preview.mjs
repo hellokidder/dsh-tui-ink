@@ -101,7 +101,7 @@ show('工具调用卡')
 emit(
   'session/event',
   { id: sessionId },
-  { type: 'tool/result', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } } },
+  { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] } } },
 )
 emit(
   'session/event',
