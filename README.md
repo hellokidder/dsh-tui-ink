@@ -116,6 +116,25 @@ npm run whale         # 重新生成并打印几帧预览
 - 只有 `dsh-base` 的 profile 里没有 `ask_user_question` 工具；要让它出现得挂
   `@deepseek-ai/dsh-tool-ask-user`（真实 tui profile 里已有）。
 
+## 热重载（开发期）
+
+宿主的 `hmr` 服务支持模块级热替换，我们的插件只要被它监听就能原地重载：
+
+```sh
+sh dev/run-tui.sh        # 已带 dev/hmr.yml（把本目录加进 hmr 的监听 root）
+# 改完源码保存 → 插件被卸载并重新 apply，终端交还再接管
+/reload                  # 也可以手动触发（等价于碰一下入口文件的 mtime）
+```
+
+实测（真 pty）：改 `app.js` 后抓到 `alt-screen 退出 → 重新进入`，欢迎行的 build 戳从 `11:21` 变成 `11:23`。
+
+限制：
+
+- 重载 = 插件重建，**内存里的对话内容会丢失**（session 在磁盘上，但还没接 `/resume`）；
+- 正在跑的回合会被取消（agent handle 被 dispose）；
+- 屏幕会闪一下（还终端 → 重新进 alt screen）；
+- 只在开发启动（带 `hmr.yml`）时生效，生产安装不需要。
+
 ## 结构
 
 ```

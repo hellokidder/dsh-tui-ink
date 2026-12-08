@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { appendFileSync, statSync } from 'node:fs'
+import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Terminal } from './term.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
@@ -231,7 +231,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /orca /aspect /fill /quit')
+        this.push('info', '可用命令：/help /model /clear /new /orca /aspect /fill /reload /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -240,6 +240,18 @@ export class InkApp {
         this.entries = []
         this.scroll = 0
         break
+      case 'reload': {
+        // 宿主 HMR 在监听本目录时，碰一下入口文件的 mtime 就会卸载重载本插件。
+        // 没带 dev/hmr.yml 启动时它只是个无副作用的空操作。
+        try {
+          const now = new Date()
+          utimesSync(SELF, now, now)
+          this.push('info', '热重载：已触发（需要以 dev/hmr.yml 启动；对话内容会重置）')
+        } catch (error) {
+          this.push('error', `热重载失败：${describeError(error)}`)
+        }
+        break
+      }
       case 'fill': {
         if (argument !== '') {
           if (!FILLS.includes(argument)) {

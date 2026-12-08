@@ -1,0 +1,11 @@
+# 开发用：让宿主 HMR 监听本插件目录，改源码即热重载插件。
+# 需要和 dev/patch.yml 一起用：
+#   DSH_HOME=$PWD/.lab/home dsh --profile ink --patch $PWD/dev/patch.yml --patch $PWD/dev/hmr.yml
+- id: hmr
+  config:
+    root:
+      - /Users/edy/Documents/Kidder/BlackHole/dsh-tui-ink
+    ignored:
+      - '**/node_modules/**'
+      - '**/.lab/**'
+      - '**/.git/**'
