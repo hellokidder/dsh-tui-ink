@@ -43,6 +43,11 @@ const ctx = {
       console.log(`[preview] agents.create(sessionId=${options.sessionId})`)
       return { agent: fakeAgent, dispose: async () => {} }
     },
+    resume: async (options) => {
+      fakeAgent.session.id = options.resumeSessionId
+      console.log(`[preview] agents.resume(${options.resumeSessionId})`)
+      return { agent: fakeAgent, dispose: async () => {} }
+    },
   },
 }
 
@@ -199,6 +204,47 @@ show('/aspect：校准方块（当前 2.0，方块看起来应接近正方形）
 app.entries = []
 await app.runCommand('/aspect 2.4')
 show('/aspect 2.4：同样的 20 列宽，行数从 10 变 8 —— 鲸鱼也会跟着变宽')
+
+// /resume：列会话 + 恢复并重放历史（先停掉鲸鱼，否则 splash 会盖住正文）
+app.whale.stop()
+app.whaleSplash = false
+services.sessionQuery = {
+  listSessions: async () => [
+    {
+      header: { id: 'session-aaa11111', createdAt: Date.now() - 3600_000, cwd: '/Users/edy/Documents/Kidder/BlackHole/dsh-tui-ink' },
+      live: false,
+      persisted: true,
+    },
+    {
+      header: { id: 'session-bbb22222', createdAt: Date.now() - 7200_000, cwd: '/Users/edy/proj/other' },
+      live: false,
+      persisted: true,
+    },
+  ],
+  readSession: async (id) => ({
+    session: { id, cwd: '/Users/edy/Documents/Kidder/BlackHole/dsh-tui-ink' },
+    events: [
+      { type: 'user/message', data: { content: [{ type: 'text', text: '上次问的问题' }], source: { kind: 'user' } } },
+      {
+        type: 'assistant/message',
+        data: {
+          message: { content: [{ type: 'text', text: '上次的回答，带一个工具调用。' }] },
+          usage: { inputTokens: 900, outputTokens: 42 },
+        },
+      },
+      { type: 'tool/call', data: { callId: 'c9', name: 'read', arguments: '{"path":"a.txt"}' } },
+      { type: 'tool/result', data: { message: { toolCallId: 'c9', content: [] } } },
+    ],
+  }),
+}
+
+app.entries = []
+await app.runCommand('/resume')
+show('/resume：列出最近会话')
+
+app.entries = []
+await app.runCommand('/resume 1')
+show('/resume 1：恢复会话并重放历史（工具卡按 id 配对）')
 
 // CSI 解析：设备回报不能被当成按键
 console.log(`[preview] CSI 6;39;15t → ${JSON.stringify(parseKey('\x1b[6;39;15t'))}`)

@@ -59,7 +59,13 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 
 ## 命令
 
-`/help` `/model` `/clear` `/new` `/orca` `/aspect` `/fill` `/quit`
+`/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/aspect` `/fill` `/quit`
+
+`/resume` 列出最近会话（序号 / 短 id / 时间 / 项目），`/resume 2` 或 `/resume <id>` 恢复：
+读会话历史重放转录，再 `ctx.agents.resume` 接上 agent，之后可以接着聊。
+
+`/reload` 触发宿主 HMR 原地重载插件；重载前会把当前会话写进 `$DSH_HOME/tui-ink-reload.json`，
+新实例启动时读到就自动 `/resume`，所以热重载**不丢对话**。
 
 `/orca`（别名 `/whale`）随时把虎鲸动画放一遍：5.7 秒、盖住正文，播完自动回到会话；`Esc` 可以打断。
 

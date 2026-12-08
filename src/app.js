@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Terminal } from './term.js'
@@ -20,6 +23,8 @@ import {
 
 const MAX_ENTRIES = 3000
 const SELF = fileURLToPath(import.meta.url)
+/** 热重载前记下当前会话，新实例启动时据此恢复（一次性）。 */
+const reloadMarker = () => join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'tui-ink-reload.json')
 // DSH_TUI_INK_DEBUG=1 时把收到的每个事件类型和载荷字段名追加到日志，
 // 用来核对"这个事件到底长什么样"，不用靠猜。
 const DEBUG_LOG = process.env.DSH_TUI_INK_DEBUG_LOG ?? '/tmp/dsh-tui-ink-events.log'
@@ -62,6 +67,7 @@ export class InkApp {
     this.git = null
     this.gitTimer = null
     this.contextCache = { at: 0, value: null }
+    this.resumeList = undefined
     this.lastLines = []
     this.whale = new WhalePlayer()
     this.whaleTimer = null
@@ -107,6 +113,19 @@ export class InkApp {
       build = `${pad(mtime.getMonth() + 1)}-${pad(mtime.getDate())} ${pad(mtime.getHours())}:${pad(mtime.getMinutes())}`
     } catch {
       // 读不到就保持"未知"：这只是诊断信息
+    }
+    // /reload 之前写下的会话标记：恢复它，做到"热重载不丢对话"
+    try {
+      const marker = reloadMarker()
+      if (existsSync(marker)) {
+        const payload = JSON.parse(readFileSync(marker, 'utf8'))
+        unlinkSync(marker)
+        if (typeof payload.sessionId === 'string' && payload.sessionId !== '') {
+          await this.resumeSession(payload.sessionId)
+        }
+      }
+    } catch (error) {
+      this.push('error', `热重载恢复失败：${describeError(error)}`)
     }
     this.push('info', `dsh-tui-ink · build ${build} · /help 看命令 · Ctrl+C 退出`)
     // 和网页端首页一样：进来自动播一次鲸鱼跃起；/whale 可以重播
@@ -231,7 +250,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /orca /aspect /fill /reload /quit')
+        this.push('info', '可用命令：/help /model /clear /new /resume /reload /orca /aspect /fill /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -240,13 +259,52 @@ export class InkApp {
         this.entries = []
         this.scroll = 0
         break
+      case 'resume': {
+        const sessions = await this.listSessions()
+        if (argument === '') {
+          if (sessions.length === 0) {
+            this.push('info', '没有可恢复的会话')
+            break
+          }
+          this.resumeList = sessions
+          const pad = (value) => String(value).padStart(2, '0')
+          for (const [index, record] of sessions.slice(0, 10).entries()) {
+            const header = record.header
+            const when = new Date(header.createdAt ?? 0)
+            const project = (header.cwd ?? '').split('/').filter((part) => part !== '').pop() ?? ''
+            this.push(
+              'info',
+              `${index + 1}) ${shortId(header.id)} · ${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())} · ${project}${record.live ? ' · live' : ''}`,
+            )
+          }
+          this.push('info', `/resume <序号|id> 恢复；共 ${sessions.length} 个会话`)
+          break
+        }
+        let target = argument.trim()
+        const numeric = Number.parseInt(target, 10)
+        if (Number.isInteger(numeric) && this.resumeList?.[numeric - 1] !== undefined) {
+          target = String(this.resumeList[numeric - 1].header.id)
+        } else if (typeof target === 'string') {
+          const match = this.resumeList?.find((record) => String(record.header.id).startsWith(target))
+          if (match !== undefined) target = String(match.header.id)
+        }
+        try {
+          await this.resumeSession(target)
+        } catch (error) {
+          this.push('error', `恢复失败：${describeError(error)}`)
+        }
+        break
+      }
       case 'reload': {
         // 宿主 HMR 在监听本目录时，碰一下入口文件的 mtime 就会卸载重载本插件。
         // 没带 dev/hmr.yml 启动时它只是个无副作用的空操作。
         try {
+          const marker = reloadMarker()
+          mkdirSync(dirname(marker), { recursive: true })
+          writeFileSync(marker, JSON.stringify({ sessionId: this.sessionId }))
           const now = new Date()
           utimesSync(SELF, now, now)
-          this.push('info', '热重载：已触发（需要以 dev/hmr.yml 启动；对话内容会重置）')
+          this.push('info', '热重载：已触发，新实例会自动恢复当前会话')
         } catch (error) {
           this.push('error', `热重载失败：${describeError(error)}`)
         }
@@ -314,6 +372,115 @@ export class InkApp {
   }
 
   // ── 事件 → 条目 ─────────────────────────────────────────────────────────
+
+  /** 列出可恢复的顶层会话（优先 sessionQuery，退回 sessionPersistence）。 */
+  async listSessions() {
+    const records = []
+    const query = this.ctx.get('sessionQuery')
+    if (query?.listSessions !== undefined) {
+      try {
+        for (const record of await query.listSessions()) records.push(record)
+      } catch {
+        // 查询服务不可用时退回持久化列表
+      }
+    }
+    if (records.length === 0) {
+      const persistence = this.ctx.get('sessionPersistence')
+      if (persistence?.list !== undefined) {
+        try {
+          for (const snapshot of await persistence.list()) {
+            records.push({ header: snapshot.header, live: false, persisted: true })
+          }
+        } catch {
+          // 没有持久化后端就返回空列表
+        }
+      }
+    }
+    return records
+      .filter((record) => record.header?.origin !== 'subagent')
+      .sort((a, b) => (b.header?.createdAt ?? 0) - (a.header?.createdAt ?? 0))
+  }
+
+  /**
+   * 恢复一个已持久化的会话：先读历史事件，再 resume 出 agent，最后重放。
+   * @param id - 会话 id。
+   */
+  async resumeSession(id) {
+    let events = []
+    let header
+    try {
+      const snapshot = await this.ctx.get('sessionQuery')?.readSession?.(id)
+      if (snapshot !== undefined && snapshot !== null) {
+        events = snapshot.events ?? []
+        header = snapshot.session
+      }
+    } catch {
+      // 读不到历史就只恢复会话本身
+    }
+    await this.resetAgent()
+    this.entries = []
+    this.usage = { input: 0, output: 0 }
+    this.toolEntries = new Map()
+    this.current = null
+    const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
+    this.handle = await this.ctx.agents.resume({
+      resumeSessionId: id,
+      agentOptions: selection ? { ...selection } : undefined,
+    })
+    this.agent = this.handle.agent
+    this.session = this.agent.session
+    this.sessionId = id
+    this.refreshGit()
+    if (events.length === 0) {
+      const local = this.session.snapshotEvents?.()
+      if (Array.isArray(local)) events = local
+    }
+    for (const event of events) this.replayEvent(event)
+    const project = (header?.cwd ?? this.currentCwd()).split('/').filter((part) => part !== '').pop() ?? ''
+    this.push('info', `已恢复会话 ${shortId(id)} · ${project} · 历史 ${events.length} 条，继续输入即可`)
+    this.requestRender()
+  }
+
+  /** 把一条历史事件画进转录（只处理用户可见的那几类）。 */
+  replayEvent(event) {
+    const data = event.data
+    if (data === undefined) return
+    switch (event.type) {
+      case 'user/message': {
+        if (data.source?.kind !== 'user') return
+        const text = extractText(data)
+        if (text !== '') this.push('user', text)
+        return
+      }
+      case 'assistant/message': {
+        const text = extractText(data.message)
+        if (text !== '') this.push('assistant', text)
+        if (data.usage) {
+          this.usage.input += data.usage.inputTokens ?? 0
+          this.usage.output += data.usage.outputTokens ?? 0
+        }
+        return
+      }
+      case 'tool/call': {
+        const label = `${data.name ?? 'tool'} ${formatArguments(data.arguments)}`.trim()
+        this.push('tool', label)
+        this.toolEntries.set(data.callId, this.entries[this.entries.length - 1])
+        return
+      }
+      case 'tool/result': {
+        const callId = data.message?.toolCallId
+        const entry = this.toolEntries.get(callId)
+        if (entry !== undefined) {
+          this.toolEntries.delete(callId)
+          entry.text = `${data.error ? '✗' : '✓'} ${entry.text.replace(/^[✓✗] /, '')}`
+          entry.kind = data.error ? 'error' : 'tool-done'
+        }
+        return
+      }
+      default:
+        return
+    }
+  }
 
   onStream(agent, frame) {
     if (!this.isMine(agent)) return
@@ -902,6 +1069,10 @@ export class InkApp {
     if (typeof exit === 'function') exit(code)
     else process.exitCode = code
   }
+}
+
+function shortId(id) {
+  return String(id).replace(/^session-/, '').slice(0, 8)
 }
 
 function formatTokens(value) {
