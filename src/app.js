@@ -297,13 +297,16 @@ export class InkApp {
   }
 
   onEvent(event) {
+    // 会话事件的载荷在 event.data 里（SessionEvent = { type, seq, time, data }）
+    const data = event.data
+    if (data === undefined) return
     switch (event.type) {
       case 'turn/start':
         this.status = 'running'
         this.requestRender()
         break
       case 'assistant/message': {
-        const text = extractText(event.message)
+        const text = extractText(data.message)
         if (this.current !== null) {
           if (this.current.text === '') this.current.text = text
           this.current.streaming = false
@@ -311,22 +314,22 @@ export class InkApp {
         } else if (text !== '') {
           this.push('assistant', text)
         }
-        if (event.usage) {
-          this.usage.input += event.usage.inputTokens ?? 0
-          this.usage.output += event.usage.outputTokens ?? 0
+        if (data.usage) {
+          this.usage.input += data.usage.inputTokens ?? 0
+          this.usage.output += data.usage.outputTokens ?? 0
         }
         this.requestRender()
         break
       }
       case 'tool/call':
-        this.push('tool', `${event.name} ${formatArguments(event.arguments)}`)
+        this.push('tool', `${data.name} ${formatArguments(data.arguments)}`)
         this.toolOpen = this.entries.length - 1
         break
       case 'tool/result': {
         const entry = this.entries[this.toolOpen]
         if (entry !== undefined && entry.kind === 'tool') {
-          entry.text = `${event.error ? '✗' : '✓'} ${entry.text.replace(/^[✓✗] /, '')}`
-          entry.kind = event.error ? 'error' : 'tool-done'
+          entry.text = `${data.error ? '✗' : '✓'} ${entry.text.replace(/^[✓✗] /, '')}`
+          entry.kind = data.error ? 'error' : 'tool-done'
           this.toolOpen = undefined
         }
         this.requestRender()
@@ -335,7 +338,7 @@ export class InkApp {
       case 'turn/end':
         this.status = 'idle'
         this.current = null
-        this.pushTurnEnd(event.reason)
+        this.pushTurnEnd(data.reason)
         this.requestRender()
         break
       default:
@@ -354,13 +357,13 @@ export class InkApp {
         this.push('info', '⏹ 已取消')
         return
       case 'error':
-        this.push('error', `✗ ${describeError(reason.error)}`)
+        this.push('error', describeError(reason.error))
         return
       case 'blocked':
-        this.push('error', '✗ 被拦截')
+        this.push('error', '被拦截')
         return
       case 'max-tokens':
-        this.push('error', '✗ 达到输出上限')
+        this.push('error', '达到输出上限')
         return
       default:
         this.push('info', `（turn 结束：${reason?.kind ?? 'unknown'}）`)

@@ -94,24 +94,26 @@ show('流式输出中')
 emit(
   'session/event',
   { id: sessionId },
-  { type: 'tool/call', turn: 1, step: 1, callId: 'call_1', name: 'bash', arguments: '{"command":"ls -la"}' },
+  { type: 'tool/call', data: { turn: 1, step: 1, callId: 'call_1', name: 'bash', arguments: '{"command":"ls -la"}' } },
 )
 show('工具调用卡')
 
 emit(
   'session/event',
   { id: sessionId },
-  { type: 'tool/result', turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } },
+  { type: 'tool/result', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'ok' }] } } },
 )
 emit(
   'session/event',
   { id: sessionId },
   {
     type: 'assistant/message',
-    turn: 1,
-    step: 1,
-    message: { content: [{ type: 'text', text: '好的，我先看一眼目录结构。这里有 3 个目录。' }] },
-    usage: { inputTokens: 1024, outputTokens: 96 },
+    data: {
+      turn: 1,
+      step: 1,
+      message: { content: [{ type: 'text', text: '好的，我先看一眼目录结构。这里有 3 个目录。' }] },
+      usage: { inputTokens: 1024, outputTokens: 96 },
+    },
   },
 )
 show('回合结算（带 token 用量）')
@@ -151,7 +153,7 @@ show('提问弹窗（已输入 2）')
 app.handleKey({ type: 'enter' })
 console.log(`[preview] 提问回答：${JSON.stringify(await pendingQuestion)}`)
 
-emit('session/event', { id: sessionId }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
+emit('session/event', { id: sessionId }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
 show('回合结束')
 
 app.handleKey({ type: 'up' })
