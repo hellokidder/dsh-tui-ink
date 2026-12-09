@@ -340,11 +340,17 @@ export class InkApp {
           break
         }
         let target = argument.trim()
-        const numeric = Number.parseInt(target, 10)
-        if (Number.isInteger(numeric) && this.resumeList?.[numeric - 1] !== undefined) {
-          target = String(this.resumeList[numeric - 1].header.id)
-        } else if (typeof target === 'string') {
-          const match = this.resumeList?.find((record) => String(record.header.id).startsWith(target))
+        // 序号永远按"刚拉到的列表"解析，避免没先跑 /resume 时把 "2" 当成 session id
+        const shown = sessions.slice(0, 10)
+        if (/^\d+$/.test(target)) {
+          const record = shown[Number.parseInt(target, 10) - 1]
+          if (record === undefined) {
+            this.push('error', `没有第 ${target} 个会话（列表里共 ${shown.length} 个，总计 ${sessions.length} 个）`)
+            break
+          }
+          target = String(record.header.id)
+        } else {
+          const match = sessions.find((record) => String(record.header.id).startsWith(target))
           if (match !== undefined) target = String(match.header.id)
         }
         try {
