@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Terminal } from './term.js'
+import { KeyParser, Terminal } from './term.js'
 import { renderMarkdown } from './markdown.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
 import {
@@ -78,6 +78,8 @@ export class InkApp {
     this.composerStyle = process.env.DSH_TUI_INK_COMPOSER === 'plain' ? 'plain' : 'card'
     this.lastLines = []
     this.whale = new WhalePlayer()
+    this.host = options.host ?? null
+    this.inputParser = null
     this.whaleTimer = null
     this.whaleSplash = false
     this.whaleWasActive = false
@@ -101,9 +103,13 @@ export class InkApp {
   // ── 生命周期 ────────────────────────────────────────────────────────────
 
   async start() {
-    this.term.start()
-    // 问终端要像素尺寸：回了就按真实格子比例重算，不回就用默认 2.6
-    this.term.queryMetrics?.()
+    if (this.host !== null) {
+      this.host.start()
+    } else {
+      this.term.start()
+      // 问终端要像素尺寸：回了就按真实格子比例重算，不回就用默认 2.6
+      this.term.queryMetrics?.()
+    }
     this.subscribe()
     this.spinnerTimer = setInterval(() => {
       if (this.status === 'running' || this.modal !== null) {
@@ -194,7 +200,8 @@ export class InkApp {
         off()
       } catch {}
     }
-    this.term.stop()
+    if (this.host !== null && this.host.kind === 'pi') this.host.stop()
+    else this.term.stop()
     try {
       await this.handle?.dispose?.()
     } catch {}
@@ -650,6 +657,17 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
+  /** pi-tui 模式下由宿主把原始输入喂进来。 */
+  feedInput(data) {
+    if (this.inputParser === null) {
+      this.inputParser = new KeyParser({
+        onKey: (key) => this.handleKey(key),
+        onDevice: (params) => this.onDeviceReport(params),
+      })
+    }
+    this.inputParser.feedString(data)
+  }
+
   /** 选中整个输入框（行首交给 Home）。 */
   selectAll() {
     this.selection = { anchor: 0 }
@@ -1019,9 +1037,13 @@ export class InkApp {
     if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES)
   }
 
-  paint() {
-    if (this.quitting) return
-    const { cols, rows } = this.term.size()
+  /**
+   * 组装一帧（纯函数式：只依赖当前状态与尺寸），供两种宿主共用。
+   * @param cols - 终端列数。
+   * @param rows - 终端行数。
+   * @returns lines（每行文本）与光标位置（0 起，modal 打开时为 null）。
+   */
+  renderFrame(cols, rows) {
     const modalLines = this.modal === null ? [] : this.modalText()
     const card = this.composerStyle === 'card'
     const inputBlock = this.modal === null ? this.composeInput(cols) : null
@@ -1030,7 +1052,7 @@ export class InkApp {
     const bodyRows = Math.max(1, rows - cardHeight - (card ? 5 : 3))
     const body = this.bodyLines(cols)
     const maxScroll = Math.max(0, body.length - bodyRows)
-    this.scroll = Math.min(Math.max(0, this.scroll), maxScroll)
+    this.scroll = Math.min(Math.max(this.scroll, 0), maxScroll)
     const end = body.length - this.scroll
     const window = body.slice(Math.max(0, end - bodyRows), end)
     while (window.length < bodyRows) window.unshift('')
@@ -1053,20 +1075,36 @@ export class InkApp {
     lines.push(truncateText(this.footerText(cols), cols))
 
     const clipped = lines.slice(0, rows)
-    this.lastLines = clipped
+    // 行首 " │ ❯ " 是 5 格 / " ❯ " 是 3 格；行索引 = 上方固定行 + 输入框内行号
+    const cursor =
+      this.modal === null
+        ? {
+            row: (card ? 3 : 2) + bodyRows + inputBlock.cursorRow,
+            col: (card ? 5 : 3) + inputBlock.cursorCol,
+          }
+        : null
+    return { lines: clipped, cursor }
+  }
+
+  paint() {
+    if (this.quitting) return
+    if (this.host !== null && this.host.kind === 'pi') {
+      this.host.requestRender()
+      return
+    }
+    const { cols, rows } = this.term.size()
+    const { lines, cursor } = this.renderFrame(cols, rows)
+    this.lastLines = lines
     let frame = '\x1b[?2026h'
-    for (let i = 0; i < clipped.length; i++) {
-      const line = clipped[i]
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
       frame += `\x1b[${i + 1};1H${line}`
       // 写满整行时再发 EL 会吃掉最后一格（光标停在待换行位）
       if (visibleWidth(line) < cols) frame += '\x1b[K'
     }
-    frame += `\x1b[${clipped.length + 1};1H\x1b[J\x1b[?2026l`
-    if (this.modal === null) {
-      // 卡片行首是 " │ ❯ "（5 格），朴素版是 " ❯ "（3 格）
-      const row = (card ? 4 : 3) + bodyRows + inputBlock.cursorRow
-      const col = (card ? 6 : 4) + inputBlock.cursorCol
-      frame += `\x1b[${row};${Math.min(col, cols)}H${SHOW_CURSOR}`
+    frame += `\x1b[${lines.length + 1};1H\x1b[J\x1b[?2026l`
+    if (cursor !== null) {
+      frame += `\x1b[${cursor.row + 1};${Math.min(cursor.col + 1, cols)}H${SHOW_CURSOR}`
     } else {
       frame += HIDE_CURSOR
     }

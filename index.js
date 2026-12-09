@@ -1,4 +1,5 @@
 import { InkApp } from './src/app.js'
+import { PiHost } from './src/pi-host.js'
 
 /**
  * dsh-tui-ink —— 一个长在 dsh 插件树里的终端 UI。
@@ -16,6 +17,9 @@ export const inject = ['profileContext', 'agents']
 export function apply(ctx, config) {
   ctx.effect(() => {
     const app = new InkApp(ctx, config)
+    // 默认用 pi-tui 做渲染宿主（alt-screen + 差分刷新）；
+    // DSH_TUI_INK_RENDER=legacy 可以退回原来的手写终端层
+    if (process.env.DSH_TUI_INK_RENDER !== 'legacy') app.host = new PiHost(app)
     app.start().catch((error) => {
       process.stderr.write(`[dsh-tui-ink] 启动失败：${error?.stack ?? error}\n`)
       ctx.get('appExit')?.(1)

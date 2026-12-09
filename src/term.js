@@ -10,6 +10,50 @@ const SHOW_CURSOR = '\x1b[?25h'
  * 全部状态都在真实进程的 stdin/stdout 上，所以 stop() 必须可重入（quit 和
  * effect disposer 都会调它）。
  */
+/** 按键解析器：把字节/字符串流切成按键，不负责持有终端。 */
+export class KeyParser {
+  constructor({ onKey, onDevice }) {
+    this.onKey = onKey
+    this.onDevice = onDevice
+    this.pending = ''
+    this.escTimer = null
+  }
+
+  feedString(text) {
+    this.pending += text
+    this.drain()
+  }
+
+  reset() {
+    clearTimeout(this.escTimer)
+    this.pending = ''
+  }
+
+  drain() {
+    while (this.pending.length > 0) {
+      const hit = parseKey(this.pending)
+      if (hit === null) {
+        // 只收到一个孤立的 ESC：raw 模式下 Esc 键本身就是一个字节，
+        // 必须等一小会儿确认后面没有序列跟着，才能当成 Esc 处理。
+        if (this.pending === '\x1b') {
+          clearTimeout(this.escTimer)
+          this.escTimer = setTimeout(() => {
+            if (this.pending === '\x1b') {
+              this.pending = ''
+              this.onKey({ type: 'escape' })
+            }
+          }, 50)
+        }
+        return
+      }
+      this.pending = this.pending.slice(hit.length)
+      if (hit.key === undefined) continue
+      if (hit.key.type === 'device') this.onDevice?.(hit.key.params)
+      else this.onKey(hit.key)
+    }
+  }
+}
+
 export class Terminal {
   constructor({ onKey, onResize, onDevice }) {
     this.out = process.stdout
@@ -18,8 +62,7 @@ export class Terminal {
     this.onResize = onResize
     this.onDevice = onDevice
     this.decoder = new StringDecoder('utf8')
-    this.pending = ''
-    this.escTimer = null
+    this.parser = new KeyParser({ onKey, onDevice })
     this.started = false
     this._onData = (buf) => this.feed(buf)
     this._onResize = () => this.onResize?.()
@@ -46,7 +89,7 @@ export class Terminal {
   stop() {
     if (!this.started) return
     this.started = false
-    clearTimeout(this.escTimer)
+    this.parser.reset()
     this.inp.off('data', this._onData)
     this.out.off('resize', this._onResize)
     try {
@@ -70,32 +113,7 @@ export class Terminal {
   }
 
   feed(buf) {
-    this.pending += this.decoder.write(buf)
-    this.drain()
-  }
-
-  drain() {
-    while (this.pending.length > 0) {
-      const hit = parseKey(this.pending)
-      if (hit === null) {
-        // 只收到一个孤立的 ESC：raw 模式下 Esc 键本身就是一个字节，
-        // 必须等一小会儿确认后面没有序列跟着，才能当成 Esc 处理。
-        if (this.pending === '\x1b') {
-          clearTimeout(this.escTimer)
-          this.escTimer = setTimeout(() => {
-            if (this.pending === '\x1b') {
-              this.pending = ''
-              this.onKey({ type: 'escape' })
-            }
-          }, 50)
-        }
-        return
-      }
-      this.pending = this.pending.slice(hit.length)
-      if (hit.key === undefined) continue
-      if (hit.key.type === 'device') this.onDevice?.(hit.key.params)
-      else this.onKey(hit.key)
-    }
+    this.parser.feedString(this.decoder.write(buf))
   }
 }
 

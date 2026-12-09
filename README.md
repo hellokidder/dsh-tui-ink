@@ -57,6 +57,18 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 真要还原 App 那种抗锯齿圆点，靠字符做不到——需要 Sixel / Kitty 图形协议直接贴像素，
 那是另一条实现路线（目前没做）。
 
+## 渲染宿主（pi-tui）
+
+默认由 `@earendil-works/pi-tui` 接管终端：alt-screen、raw mode、resize、**差分渲染**
+（只重写变化的行，用 CSI 2026 原子刷新）都交给它；我们只提供一个 `Component`，
+把 `renderFrame()` 的结果按行返回。同样的操作在 pty 里对比，输出字节从 366KB 降到 141KB。
+
+```
+DSH_TUI_INK_RENDER=legacy sh dev/run-tui.sh   # 退回手写终端层（对照/排障用）
+```
+
+下一步迁移（未做）：用 pi-tui 的 `Editor` 替换自写输入框与选区，用 `Image` 组件显示位图鲸鱼/工具结果图片。
+
 ## 输入框样式
 
 默认是圆角卡片（`card`），`/style plain` 可以切回单行：
