@@ -260,6 +260,7 @@ app.input = ''
 app.cursor = 0
 
 await app.runCommand('/resume')
+app.handlePickerKey('\x1b')
 show('/resume：列出最近会话')
 
 app.entries = []

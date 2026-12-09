@@ -64,6 +64,7 @@ const LOCAL_COMMANDS = [
   { name: 'model', description: '当前模型' },
   { name: 'resume', description: '选择会话（全屏 picker）' },
   { name: 'yield', description: '让出会话给其它窗口' },
+  { name: 'takeover', description: '强占会话（结束占用进程）' },
   { name: 'logs', description: '查看 console 日志（TUI 期间被重定向）' },
   { name: 'reload', description: '热重载插件' },
   { name: 'orca', description: '播放虎鲸动画' },
@@ -263,6 +264,7 @@ export class InkApp {
     this.whaleTimer = null
     this.resolveModal('cancelled')
     this.stopObserving()
+    this.closePicker()
     if (this.takeoverTimer !== null) clearInterval(this.takeoverTimer)
     this.takeoverTimer = null
     this.clearHandoff()
@@ -369,7 +371,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /resume /yield /logs /reload /orca /style /aspect /fill /quit')
+        this.push('info', '可用命令：/help /model /clear /new /resume /yield /takeover /logs /reload /orca /style /aspect /fill /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -430,6 +432,34 @@ export class InkApp {
         } catch {
           this.push('info', 'console 日志不存在（TUI 运行期间的 console.* 会写进这里）')
         }
+        break
+      }
+      case 'takeover':
+      case 'steal':
+      case 'force': {
+        const target = argument.trim()
+        if (target === '') {
+          if (this.sessionId === null) {
+            this.push('error', '没有目标会话：/takeover <序号|id>，或先在 picker 里选中一个会话')
+            break
+          }
+          await this.takeoverSession(this.sessionId)
+          break
+        }
+        const sessions = await this.listSessions()
+        let resolved = target
+        if (/^\d+$/.test(resolved)) {
+          const record = sessions.slice(0, 10)[Number.parseInt(resolved, 10) - 1]
+          if (record === undefined) {
+            this.push('error', `没有第 ${target} 个会话（列表里共 ${Math.min(10, sessions.length)} 个，总计 ${sessions.length} 个）`)
+            break
+          }
+          resolved = String(record.header.id)
+        } else {
+          const match = sessions.find((record) => String(record.header.id).startsWith(resolved))
+          if (match !== undefined) resolved = String(match.header.id)
+        }
+        await this.takeoverSession(resolved)
         break
       }
       case 'reload': {
@@ -1173,7 +1203,10 @@ export class InkApp {
       }
     }
     while (lines.length < rows - 1) lines.push('')
-    lines.push(truncateText(` ${dim('数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · Esc 取消')}`, cols))
+    const hinted = wide
+      ? '数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · ! 强占 · Esc 取消'
+      : '数字直选 · ↑↓ 移动 · Enter 打开 · ! 强占'
+    lines.push(truncateText(` ${dim(hinted)}`, cols))
     return { lines: lines.slice(0, rows), cursor: null }
   }
 
@@ -1284,6 +1317,15 @@ export class InkApp {
       }
       return
     }
+    // ! 强占：搜索框为空时，对高亮行执行 takeover
+    if (picker.query === '' && data === '!') {
+      const item = items[picker.index]
+      if (item !== undefined) {
+        this.closePicker()
+        void this.takeoverSession(item.id)
+      }
+      return
+    }
     // 数字直选：搜索框为空时，1-9 直接打开对应行
     if (picker.query === '' && /^[1-9]$/.test(data)) {
       const item = items[Number(data) - 1]
@@ -1301,6 +1343,15 @@ export class InkApp {
       picker.query += data.replace(/[\r\n]+/g, ' ')
       picker.index = 0
       this.requestRender()
+    }
+  }
+
+  /** 强占会话：结束占用进程（必要时）后恢复。 */
+  async takeoverSession(id) {
+    try {
+      await this.resumeSession(id, { force: true })
+    } catch (error) {
+      this.push('error', `强占失败：${describeError(error)}`)
     }
   }
 
