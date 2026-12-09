@@ -770,6 +770,14 @@ export class InkApp {
   }
 
   handleKey(key) {
+    // DSH_TUI_INK_DEBUG=1 时把按键类型写进日志，用来确认终端到底送了什么过来
+    if (process.env.DSH_TUI_INK_DEBUG === '1') {
+      try {
+        appendFileSync('/tmp/dsh-tui-ink-keys.log', `${Date.now()} ${key.type}${key.name === undefined ? '' : `:${key.name}`}\n`)
+      } catch {
+        // 日志写不进去不影响输入
+      }
+    }
     if (this.modal !== null) {
       this.handleModalKey(key)
       return
