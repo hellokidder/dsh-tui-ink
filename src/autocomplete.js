@@ -37,7 +37,9 @@ export class DshAutocompleteProvider {
     return new CombinedAutocompleteProvider(this.app.autocompleteCommands(), this.app.currentCwd(), this.app.fdPath)
   }
 
-  getSuggestions(lines, line, col, options) {
+  async getSuggestions(lines, line, col, options) {
+    // 每次弹菜单前刷新一次技能目录（内部有 3 秒缓存）
+    await this.app.refreshSkills?.()
     return this.current().getSuggestions(lines, line, col, options)
   }
 

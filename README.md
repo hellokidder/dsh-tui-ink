@@ -84,8 +84,11 @@ DSH_TUI_INK_RENDER=legacy sh dev/run-tui.sh   # 退回手写终端层（对照/�
  ╰────────────────────────────────────╯
 ```
 
-- `/`：命令名补全（本地命令 + 宿主 `ctx.commands` 注册的命令，后者需要 live agent）；
+- `/`：补全三来源 —— 本地命令、宿主 `ctx.commands` 注册的命令（需要 live agent）、
+  以及**用户可调用的技能**（`ctx.skills.list()` 里 `userInvocable` 的条目，3 秒缓存）；
   `Enter` **选中并立即执行**，`Tab` 只插入（给需要参数的 skill 留出继续输入的空间）。
+- 提交时的分流：本地命令→本地执行；宿主命令→`ctx.commands.execute()`；其余 `/name`
+  （例如技能）→ 作为普通用户消息发给模型，不再报"未知命令"。
 - `@`：文件补全，用 `fd`（PATH 或 `~/.kimi-code/bin/fd` 等常见位置）做整树模糊搜索并尊重
   `.gitignore`；没有 `fd` 时退回目录扫描。`Tab`/`Enter` 都只插入，不发送。
 - `↑`/`↓`/`PgUp`/`PgDn` 移动，`Esc` 只关列表（不清空输入），继续输入即过滤，无匹配时列表消失。

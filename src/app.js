@@ -99,6 +99,8 @@ export class InkApp {
     this.inputParser = null
     this.editor = null
     this.fdPath = resolveFd()
+    this.skills = []
+    this.skillsAt = 0
     this.whaleTimer = null
     this.whaleSplash = false
     this.whaleWasActive = false
@@ -258,8 +260,28 @@ export class InkApp {
     this.cursor = 0
     this.scroll = 0
     if (text.startsWith('/')) {
-      await this.runCommand(text)
-      return
+      const name = text.slice(1).split(/\s+/)[0] ?? ''
+      if (this.isLocalCommand(name)) {
+        await this.runCommand(text)
+        return
+      }
+      // 宿主命令（ctx.commands）走命令通道；技能/普通文本则作为用户消息发给模型
+      try {
+        const agent = await this.ensureAgent()
+        const registry = this.ctx.get('commands')
+        const known = typeof registry?.find === 'function' ? registry.find(agent, name) : undefined
+        if (known !== undefined && typeof registry?.execute === 'function') {
+          const controller = new AbortController()
+          const execution = await registry.execute(agent, text, [], controller.signal)
+          const result = execution?.result
+          if (result?.text !== undefined) this.push(result.kind === 'error' ? 'error' : 'info', result.text)
+          this.requestRender()
+          return
+        }
+      } catch (error) {
+        this.push('error', `命令执行失败：${describeError(error)}`)
+        return
+      }
     }
     this.editor?.addToHistory?.(text)
     this.push('user', text)
@@ -679,7 +701,25 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
-  /** `/` 补全用的命令表：本地命令 + 宿主注册的命令（需要 live agent）。 */
+  /** 刷新可被 `/` 调用的技能（用户可调用；带 3 秒缓存）。 */
+  async refreshSkills(force = false) {
+    const now = Date.now()
+    if (!force && now - this.skillsAt < 3000) return this.skills
+    this.skillsAt = now
+    const service = this.ctx.get('skills')
+    if (typeof service?.list !== 'function') return this.skills
+    try {
+      const list = await service.list({ scope: this.agent ?? undefined, cwd: this.currentCwd() })
+      this.skills = list
+        .filter((skill) => skill?.invocation?.userInvocable === true)
+        .map((skill) => ({ name: skill.name, description: skill.description }))
+    } catch {
+      // 列不出技能时退回只用命令
+    }
+    return this.skills
+  }
+
+  /** `/` 补全用的命令表：本地命令 + 宿主注册的命令（需要 live agent）+ 用户可调用技能。 */
   autocompleteCommands() {
     const commands = LOCAL_COMMANDS.map((command) => ({ name: command.name, description: command.description }))
     const seen = new Set(commands.map((command) => command.name))
@@ -696,7 +736,18 @@ export class InkApp {
         // 宿主命令列表拿不到时只用本地命令
       }
     }
+    // 技能放在最后：同名时以命令为准
+    for (const skill of this.skills) {
+      if (skill.name === undefined || seen.has(skill.name)) continue
+      seen.add(skill.name)
+      commands.push({ name: skill.name, description: skill.description })
+    }
     return commands
+  }
+
+  /** 是否是 TUI 自己处理的本地命令。 */
+  isLocalCommand(name) {
+    return name === 'whale' || LOCAL_COMMANDS.some((command) => command.name === name)
   }
 
   /** pi-tui 宿主创建好 Editor 后接进来：文本编辑交给它，全局键仍归我们。 */
