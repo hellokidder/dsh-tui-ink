@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { execFile, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { existsSync, globSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
@@ -320,7 +320,9 @@ export class InkApp {
         break
       case 'resume': {
         const sessions = await this.listSessions()
-        if (argument === '') {
+        const force = /(?:^|\s)--?force(?:\s|$)/.test(argument)
+        const cleaned = argument.replace(/(?:^|\s)--?force(?:\s|$)/g, ' ').trim()
+        if (cleaned === '' && !force) {
           if (sessions.length === 0) {
             this.push('info', '没有可恢复的会话')
             break
@@ -339,7 +341,7 @@ export class InkApp {
           this.push('info', `/resume <序号|id> 恢复；共 ${sessions.length} 个会话`)
           break
         }
-        let target = argument.trim()
+        let target = cleaned
         // 序号永远按"刚拉到的列表"解析，避免没先跑 /resume 时把 "2" 当成 session id
         const shown = sessions.slice(0, 10)
         if (/^\d+$/.test(target)) {
@@ -354,7 +356,7 @@ export class InkApp {
           if (match !== undefined) target = String(match.header.id)
         }
         try {
-          await this.resumeSession(target)
+          await this.resumeSession(target, { force })
         } catch (error) {
           this.push('error', `恢复失败：${describeError(error)}`)
         }
@@ -477,7 +479,7 @@ export class InkApp {
    * 恢复一个已持久化的会话：先读历史事件，再 resume 出 agent，最后重放。
    * @param id - 会话 id。
    */
-  async resumeSession(id) {
+  async resumeSession(id, options = {}) {
     if (this.sessionId === id && this.agent !== null) {
       this.push('info', '已经是当前会话')
       this.requestRender()
@@ -507,14 +509,36 @@ export class InkApp {
       } catch (error) {
         const message = describeError(error)
         if (/already owned by an active write handle/.test(message)) {
-          this.push(
-            'error',
-            `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边，再用 /resume 重新选择`,
-          )
-          this.requestRender()
-          return
+          const holders = this.lockHolders(id).filter((pid) => pid !== process.pid)
+          if (options.force === true && holders.length > 0) {
+            this.push('info', `正在结束占用进程 ${holders.join(', ')} 以释放 ${shortId(id)}…`)
+            this.requestRender()
+            const freed = await this.releaseLock(id)
+            if (!freed) {
+              this.push('error', `结束进程后锁仍被占用：${holders.join(', ')}（可以手动 kill 后再 /resume）`)
+              this.requestRender()
+              return
+            }
+            handle = await this.ctx.agents.resume({
+              resumeSessionId: id,
+              agentOptions: selection ? { ...selection } : undefined,
+            })
+          } else if (holders.length > 0) {
+            const who = holders.map((pid) => `${pid}（${this.processCommand(pid)}）`).join('、')
+            this.push(
+              'error',
+              `会话 ${shortId(id)} 正被进程 ${who} 占用；关掉那个窗口，或用 /resume ${shortId(id)} --force 结束它`,
+            )
+            this.requestRender()
+            return
+          } else {
+            this.push('error', `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边再恢复`)
+            this.requestRender()
+            return
+          }
+        } else {
+          throw error
         }
-        throw error
       }
     }
     await this.resetAgent()
@@ -731,6 +755,64 @@ export class InkApp {
   }
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
+
+  /** DSH 家目录（会话存储从这里往下找）。 */
+  dshHome() {
+    return this.ctx.get('profileContext')?.home ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  }
+
+  /** 会话目录里的内核写锁文件（POSIX flock）。 */
+  sessionLockPaths(id) {
+    try {
+      return globSync(join(this.dshHome(), 'sessions', '*', id, 'session.lock'))
+    } catch {
+      return []
+    }
+  }
+
+  /** 哪些进程持有这把锁（lsof）。 */
+  lockHolders(id) {
+    const holders = []
+    for (const lockPath of this.sessionLockPaths(id)) {
+      try {
+        const out = execFileSync('lsof', ['-t', lockPath], { encoding: 'utf8' })
+        for (const line of out.split('\n')) {
+          const pid = Number.parseInt(line.trim(), 10)
+          if (Number.isInteger(pid) && pid > 0 && !holders.includes(pid)) holders.push(pid)
+        }
+      } catch {
+        // lsof 没有输出（没人持有）或系统没有 lsof
+      }
+    }
+    return holders
+  }
+
+  /** 进程命令行，用来告诉用户要结束的是谁。 */
+  processCommand(pid) {
+    try {
+      return execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).trim()
+    } catch {
+      return '(未知进程)'
+    }
+  }
+
+  /** 结束占用者并等锁释放；返回是否成功释放。 */
+  async releaseLock(id) {
+    const holders = this.lockHolders(id).filter((pid) => pid !== process.pid)
+    for (const pid of holders) {
+      try {
+        process.kill(pid, 'SIGTERM')
+      } catch {
+        // 进程可能已经退出
+      }
+    }
+    const deadline = Date.now() + 4000
+    while (Date.now() < deadline) {
+      if (this.lockHolders(id).filter((pid) => pid !== process.pid).length === 0) return true
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
+    return this.lockHolders(id).filter((pid) => pid !== process.pid).length === 0
+  }
 
   /** 刷新可被 `/` 调用的技能（用户可调用；带 3 秒缓存）。 */
   async refreshSkills(force = false) {
