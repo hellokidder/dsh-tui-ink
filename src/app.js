@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { matchesKey } from '@earendil-works/pi-tui'
+import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui'
 import { resolveFd } from './autocomplete.js'
 import { KeyParser, Terminal } from './term.js'
 import { renderMarkdown } from './markdown.js'
@@ -718,38 +718,40 @@ export class InkApp {
     return this.inputParser
   }
 
-  /** pi-tui 模式下由宿主把原始输入喂进来。 */
-  feedInput(data) {
-    // 弹窗打开时输入归我们（审批 y/n、提问输入），Editor 不参与
+  /**
+   * pi-tui 输入监听的第一道关：返回 true 表示"我们处理并吞掉"，
+   * false 表示交给 pi-tui 派发给获得焦点的 Editor（它会过滤键的 release 事件，
+   * 否则 Ghostty 这类开了事件类型的终端会把一次按键投递两遍 —— 表现为 "aa"）。
+   */
+  handleGlobalInput(data) {
     if (this.modal !== null) {
       this.ensureParser().feedString(data)
-      return
+      return true
     }
-    if (this.editor !== null) {
-      if (matchesKey(data, 'ctrl+c')) {
-        this.handleCtrl('c')
-        return
-      }
-      if (matchesKey(data, 'ctrl+a') || data === '\x01') {
-        this.copyAllInput()
-        return
-      }
-      if (matchesKey(data, 'escape') || data === '\x1b') {
-        // 补全列表打开时 Esc 只关列表，别清空输入
-        if (this.editor.isShowingAutocomplete?.() === true) {
-          this.editor.handleInput(data)
-          this.requestRender()
-          return
-        }
-        this.handleEscape()
-        return
-      }
-      this.editor.focused = true
+    if (isKeyRelease(data)) return true
+    if (matchesKey(data, 'ctrl+c')) {
+      this.handleCtrl('c')
+      return true
+    }
+    if (matchesKey(data, 'ctrl+a')) {
+      this.copyAllInput()
+      return true
+    }
+    if (matchesKey(data, 'escape')) {
+      // 补全列表打开时让 Editor 自己处理 Esc（只关列表）
+      if (this.editor?.isShowingAutocomplete?.() === true) return false
+      this.handleEscape()
+      return true
+    }
+    return false
+  }
+
+  /** 兜底入口（legacy 或测试用）。 */
+  feedInput(data) {
+    if (!this.handleGlobalInput(data) && this.editor !== null) {
       this.editor.handleInput(data)
       this.requestRender()
-      return
     }
-    this.ensureParser().feedString(data)
   }
 
   /**

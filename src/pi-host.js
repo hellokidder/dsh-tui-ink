@@ -63,13 +63,11 @@ export class PiHost {
     }
     this.adapter = adapter
     this.tui.setLayoutRoot(adapter)
-    this.tui.setFocus(adapter)
+    // 焦点给 Editor：pi-tui 派发输入时会先过滤键的 release 事件
+    this.tui.setFocus(this.editor)
     this.tui.setShowHardwareCursor(true)
-    // 输入全部交给 InkApp 的解析器：它已经处理 kitty CSI u、bracketed paste、Shift+Enter
-    this.tui.addInputListener((data) => {
-      app.feedInput(data)
-      return { consume: true }
-    })
+    // 只截获全局键；其余交给 pi-tui 派发给 Editor
+    this.tui.addInputListener((data) => (app.handleGlobalInput(data) ? { consume: true } : undefined))
     this.tui.start()
   }
 
