@@ -10,7 +10,7 @@ import { InkApp } from '../src/app.js'
 import { parseKey } from '../src/term.js'
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
-const strip = (line) => line.replace(ANSI, '')
+const strip = (line) => line.replace(/\x1b\[7m(.*?)\x1b\[0m/g, '⟦$1⟧').replace(ANSI, '')
 const RULE = '─'.repeat(76)
 
 const handlers = new Map()
@@ -246,6 +246,13 @@ services.sessionQuery = {
 }
 
 app.entries = []
+app.input = '选中我这段文字'
+app.cursor = app.input.length
+app.handleKey({ type: 'ctrl', name: 'a' })
+show('Ctrl+A 全选（⟦反显⟧；Ctrl+C 复制，Shift+←/→ 扩选）')
+app.selection = null
+app.entries = []
+
 app.input = '第一行：粘贴进来的内容\n第二行\n第三行'
 app.cursor = app.input.length
 show('多行输入：卡片自动变高（粘贴不再自动发送）')

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -18,6 +18,7 @@ import {
   tailText,
   textWidth,
   sliceCells,
+  charWidth,
   truncateAnsi,
   truncateText,
   visibleWidth,
@@ -72,6 +73,7 @@ export class InkApp {
     this.gitTimer = null
     this.contextCache = { at: 0, value: null }
     this.resumeList = undefined
+    this.selection = null
     // 输入框样式：card（圆角卡片）或 plain（单行）；DSH_TUI_INK_COMPOSER 可覆盖
     this.composerStyle = process.env.DSH_TUI_INK_COMPOSER === 'plain' ? 'plain' : 'card'
     this.lastLines = []
@@ -648,8 +650,77 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
+  /** 当前选区（字符下标区间），没有选区时返回 null。 */
+  selectionRange() {
+    if (this.selection === null) return null
+    const from = Math.min(this.selection.anchor, this.cursor)
+    const to = Math.max(this.selection.anchor, this.cursor)
+    return to > from ? { from, to } : null
+  }
+
+  clearSelection() {
+    this.selection = null
+  }
+
+  /** 删除选区内容；返回是否真的删了。 */
+  deleteSelection() {
+    const range = this.selectionRange()
+    if (range === null) return false
+    this.input = this.input.slice(0, range.from) + this.input.slice(range.to)
+    this.cursor = range.from
+    this.selection = null
+    this.requestRender()
+    return true
+  }
+
+  /** 复制到剪贴板：OSC 52 + macOS 的 pbcopy 兜底。 */
+  copySelection() {
+    const range = this.selectionRange()
+    if (range === null) return false
+    const text = this.input.slice(range.from, range.to)
+    this.selection = null
+    if (text !== '') {
+      const base64 = Buffer.from(text, 'utf8').toString('base64')
+      this.term.write(`\x1b]52;c;${base64}\x07`)
+      if (process.platform === 'darwin') {
+        try {
+          const child = spawn('pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'] })
+          child.on('error', () => {})
+          child.stdin.end(text)
+        } catch {
+          // 没有 pbcopy 就只靠 OSC 52
+        }
+      }
+    }
+    this.push('info', `已复制 ${text.length} 个字符`)
+    this.requestRender()
+    return true
+  }
+
+  /** 给一段文本按单元格区间加反显（用于选区）。 */
+  highlightCells(text, from, to) {
+    if (to <= from) return text
+    let out = ''
+    let cells = 0
+    let reversed = false
+    for (const ch of text) {
+      const width = charWidth(ch.codePointAt(0))
+      const start = cells
+      const end = cells + width
+      const on = start < to && end > from
+      if (on !== reversed) {
+        out += on ? '\x1b[7m' : '\x1b[0m'
+        reversed = on
+      }
+      out += ch
+      cells = end
+    }
+    return reversed ? `${out}\x1b[0m` : out
+  }
+
   insertText(text) {
     if (text === '') return
+    this.deleteSelection()
     this.input = this.input.slice(0, this.cursor) + text + this.input.slice(this.cursor)
     this.cursor += text.length
     this.requestRender()
@@ -663,6 +734,19 @@ export class InkApp {
   /** 光标所在行的起始偏移。 */
   cursorLineStart() {
     return this.input.lastIndexOf('\n', Math.max(0, this.cursor - 1)) + 1
+  }
+
+  /** 左右移动；shift 时从当前锚点扩选。 */
+  moveCursor(delta, shift) {
+    const target = Math.max(0, Math.min(this.input.length, this.cursor + delta))
+    if (shift) {
+      if (this.selection === null) this.selection = { anchor: this.cursor }
+      this.cursor = target
+    } else {
+      this.selection = null
+      this.cursor = target
+    }
+    this.requestRender()
   }
 
   /** 上下移动：保持列位置，越界时停在该行末尾。 */
@@ -700,6 +784,7 @@ export class InkApp {
         void this.submit()
         return
       case 'backspace':
+        if (this.deleteSelection()) return
         if (this.cursor > 0) {
           this.input = this.input.slice(0, this.cursor - 1) + this.input.slice(this.cursor)
           this.cursor -= 1
@@ -707,28 +792,30 @@ export class InkApp {
         this.requestRender()
         return
       case 'delete':
+        if (this.deleteSelection()) return
         this.input = this.input.slice(0, this.cursor) + this.input.slice(this.cursor + 1)
         this.requestRender()
         return
       case 'left':
-        this.cursor = Math.max(0, this.cursor - 1)
-        this.requestRender()
+        this.moveCursor(-1, key.shift === true)
         return
       case 'right':
-        this.cursor = Math.min(this.input.length, this.cursor + 1)
-        this.requestRender()
+        this.moveCursor(1, key.shift === true)
         return
       case 'home':
+        this.clearSelection()
         this.cursor = this.cursorLineStart()
         this.requestRender()
         return
       case 'end': {
+        this.clearSelection()
         const next = this.input.indexOf('\n', this.cursor)
         this.cursor = next < 0 ? this.input.length : next
         this.requestRender()
         return
       }
       case 'up':
+        this.clearSelection()
         if (this.input.includes('\n')) {
           this.moveCursorLine(-1)
           return
@@ -737,6 +824,7 @@ export class InkApp {
         this.requestRender()
         return
       case 'down':
+        this.clearSelection()
         if (this.input.includes('\n')) {
           this.moveCursorLine(1)
           return
@@ -753,6 +841,11 @@ export class InkApp {
         this.requestRender()
         return
       case 'escape':
+        if (this.selectionRange() !== null) {
+          this.clearSelection()
+          this.requestRender()
+          return
+        }
         if (this.whale.active) {
           this.whale.stop()
           this.whaleSplash = false
@@ -773,6 +866,10 @@ export class InkApp {
 
   handleCtrl(name) {
     if (name === 'c') {
+      if (this.selectionRange() !== null) {
+        this.copySelection()
+        return
+      }
       if (this.status === 'running') {
         this.agent?.cancel?.({ kind: 'user' })
         this.push('info', '⏹ 已发出取消')
@@ -793,7 +890,11 @@ export class InkApp {
       return
     }
     if (name === 'a') {
-      this.cursor = 0
+      // 输入框内全选；行首交给 Home
+      this.selection = { anchor: 0 }
+      this.cursor = this.input.length
+      this.requestRender()
+      return
     } else if (name === 'e') {
       this.cursor = this.input.length
     } else if (name === 'u') {
@@ -967,7 +1068,9 @@ export class InkApp {
   footerText(cols) {
     const hints =
       this.modal === null
-        ? 'Enter 发送 · Ctrl+C 取消/退出 · ↑↓ 翻历史'
+        ? this.selectionRange() !== null
+          ? 'Ctrl+C 复制 · Shift+←/→ 扩选 · Esc 取消'
+          : 'Enter 发送 · Ctrl+A 全选 · ↑↓ 翻历史'
         : this.modal.type === 'approval'
           ? 'y 允许 · n 拒绝 · Esc 取消'
           : '输入序号回车 · Esc 跳过'
@@ -987,6 +1090,13 @@ export class InkApp {
     const column = before.length - (before.lastIndexOf('\n') + 1)
     // 光标列按“单元格”算（中文算 2 格），而不是字符个数
     const cursorCells = textWidth(lines[cursorLine]?.slice(0, column) ?? '')
+    const range = this.selectionRange()
+    const lineOffsets = []
+    let consumed = 0
+    for (const line of lines) {
+      lineOffsets.push(consumed)
+      consumed += line.length + 1
+    }
     let start = Math.max(0, cursorLine - (maxRows - 1))
     if (start > lines.length - maxRows) start = Math.max(0, lines.length - maxRows)
 
@@ -1006,6 +1116,20 @@ export class InkApp {
       const reserved = (lead === '' ? 0 : 1) + (offset + avail < lineCells ? 1 : 0)
       let shown = lead + sliceCells(raw, offset, Math.max(1, avail - reserved))
       if (offset + avail < lineCells) shown += '…'
+      if (range !== null) {
+        const lineStart = lineOffsets[index]
+        const fromChar = Math.max(range.from, lineStart) - lineStart
+        const toChar = Math.min(range.to, lineStart + raw.length) - lineStart
+        if (toChar > fromChar) {
+          const fromCell = textWidth(raw.slice(0, fromChar))
+          const toCell = textWidth(raw.slice(0, toChar))
+          const leadCells = lead === '' ? 0 : 1
+          const total = textWidth(shown)
+          const visFrom = Math.max(0, Math.min(total, leadCells + (fromCell - offset)))
+          const visTo = Math.max(0, Math.min(total, leadCells + (toCell - offset)))
+          if (visTo > visFrom) shown = this.highlightCells(shown, visFrom, visTo)
+        }
+      }
       rows.push(`${index === 0 ? cyan('❯') : ' '} ${shown}`)
       if (cursorHere) {
         cursorCol = Math.max(0, Math.min(avail, (lead === '' ? 0 : 1) + Math.max(0, cursorCells - offset)))

@@ -161,10 +161,13 @@ export function parseKey(buffer) {
 }
 
 function csiKey(params, final) {
-  if (final === 'A') return { type: 'up' }
-  if (final === 'B') return { type: 'down' }
-  if (final === 'C') return { type: 'right' }
-  if (final === 'D') return { type: 'left' }
+  // 修饰符形如 "1;2"（2 = Shift）、"1;6"（Shift+Ctrl）等
+  const modifier = Number.parseInt(String(params).split(';')[1] ?? '', 10)
+  const shift = Number.isFinite(modifier) && (modifier === 2 || modifier === 4 || modifier === 6 || modifier === 8)
+  if (final === 'A') return { type: 'up', shift }
+  if (final === 'B') return { type: 'down', shift }
+  if (final === 'C') return { type: 'right', shift }
+  if (final === 'D') return { type: 'left', shift }
   if (final === 'H') return { type: 'home' }
   if (final === 'F') return { type: 'end' }
   if (final === '~') {
