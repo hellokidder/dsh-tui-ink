@@ -64,7 +64,7 @@ const LOCAL_COMMANDS = [
   { name: 'model', description: '当前模型' },
   { name: 'resume', description: '选择会话（全屏 picker）' },
   { name: 'yield', description: '让出会话给其它窗口' },
-  { name: 'takeover', description: '强占会话（结束占用进程）' },
+  { name: 'takeover', description: '选择会话并强占（picker）' },
   { name: 'logs', description: '查看 console 日志（TUI 期间被重定向）' },
   { name: 'reload', description: '热重载插件' },
   { name: 'orca', description: '播放虎鲸动画' },
@@ -407,29 +407,7 @@ export class InkApp {
       case 'takeover':
       case 'steal':
       case 'force': {
-        const target = argument.trim()
-        if (target === '') {
-          if (this.sessionId === null) {
-            this.push('error', '没有目标会话：/takeover <序号|id>，或先在 picker 里选中一个会话')
-            break
-          }
-          await this.takeoverSession(this.sessionId)
-          break
-        }
-        const sessions = await this.listSessions()
-        let resolved = target
-        if (/^\d+$/.test(resolved)) {
-          const record = sessions.slice(0, 10)[Number.parseInt(resolved, 10) - 1]
-          if (record === undefined) {
-            this.push('error', `没有第 ${target} 个会话（列表里共 ${Math.min(10, sessions.length)} 个，总计 ${sessions.length} 个）`)
-            break
-          }
-          resolved = String(record.header.id)
-        } else {
-          const match = sessions.find((record) => String(record.header.id).startsWith(resolved))
-          if (match !== undefined) resolved = String(match.header.id)
-        }
-        await this.takeoverSession(resolved)
+        await this.openPicker('takeover')
         break
       }
       case 'reload': {
@@ -966,8 +944,8 @@ export class InkApp {
     this.picker = null
   }
 
-  async openPicker() {
-    this.picker = { tab: 'workspace', query: '', index: 0, items: [], loading: true, pageSize: 10 }
+  async openPicker(mode = 'resume') {
+    this.picker = { mode, tab: 'workspace', query: '', index: 0, items: [], loading: true, pageSize: 10 }
     if (this.pickerTimer !== undefined && this.pickerTimer !== null) clearInterval(this.pickerTimer)
     this.pickerTimer = setInterval(() => {
       void this.refreshPickerOwners()
@@ -1103,7 +1081,8 @@ export class InkApp {
     const lines = []
     // 标题行：左边名字，右边页码
     const pageLabel = dim(`第 ${page + 1}/${pages} 页`)
-    const titleLeft = ` ${bold('会话')} ${dim(`· ${items.length} 个 · 按更新时间 · 状态=占用者`)}`
+    const modeLabel = picker.mode === 'takeover' ? bold(red('强占')) : bold('会话')
+    const titleLeft = ` ${modeLabel} ${dim(`· ${items.length} 个 · 按更新时间 · 状态=占用者`)}`
     lines.push(truncateText(titleLeft + ' '.repeat(Math.max(1, cols - visibleWidth(titleLeft) - visibleWidth(pageLabel) - 1)) + pageLabel, cols))
     // Tab 行
     lines.push(truncateText(`  ${tabs}`, cols))
@@ -1165,9 +1144,14 @@ export class InkApp {
       }
     }
     while (lines.length < rows - 1) lines.push('')
-    const hinted = wide
-      ? '数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · ! 强占 · Esc 取消'
-      : '数字直选 · ↑↓ 移动 · Enter 打开 · ! 强占'
+    const hinted =
+      picker.mode === 'takeover'
+        ? wide
+          ? '数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 强占（结束占用进程） · Esc 取消'
+          : '数字直选 · ↑↓ 移动 · Enter 强占 · Esc 取消'
+        : wide
+          ? '数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · ! 强占 · Esc 取消'
+          : '数字直选 · ↑↓ 移动 · Enter 打开 · ! 强占'
     lines.push(truncateText(` ${dim(hinted)}`, cols))
     return { lines: lines.slice(0, rows), cursor: null }
   }
@@ -1206,8 +1190,9 @@ export class InkApp {
     const index = (picker.renderStart ?? 0) + Math.floor(row / (picker.itemHeight ?? 1))
     if (index < 0 || index >= items.length) return undefined
     const item = items[index]
+    const mode = picker.mode
     this.closePicker()
-    void this.openFromPicker(item)
+    void this.openFromPicker(item, mode)
     return { handled: true, render: true }
   }
 
@@ -1267,8 +1252,9 @@ export class InkApp {
     }
     if (matchesKey(data, 'enter')) {
       const item = items[picker.index]
+      const mode = picker.mode
       this.closePicker()
-      if (item !== undefined) void this.openFromPicker(item)
+      if (item !== undefined) void this.openFromPicker(item, mode)
       return
     }
     // ! 强占：搜索框为空时，对高亮行执行 takeover
@@ -1283,8 +1269,9 @@ export class InkApp {
     // 数字直选：搜索框为空时，1-9 直接打开对应行
     if (picker.query === '' && /^[1-9]$/.test(data)) {
       const item = items[Number(data) - 1]
+      const mode = picker.mode
       this.closePicker()
-      if (item !== undefined) void this.openFromPicker(item)
+      if (item !== undefined) void this.openFromPicker(item, mode)
       return
     }
     // 其余可见字符进搜索框
@@ -1296,7 +1283,11 @@ export class InkApp {
   }
 
   /** 从选择器打开一个会话：被别的进程占用时进入只读观测 + 排队。 */
-  async openFromPicker(item) {
+  async openFromPicker(item, mode = 'resume') {
+    if (mode === 'takeover') {
+      await this.takeoverSession(item.id)
+      return
+    }
     const picker = this.picker
     const ownerPid = picker?.owners?.get(item.id)
     const occupied = ownerPid !== undefined && ownerPid !== process.pid
