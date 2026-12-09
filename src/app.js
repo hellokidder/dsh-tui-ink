@@ -478,6 +478,11 @@ export class InkApp {
    * @param id - 会话 id。
    */
   async resumeSession(id) {
+    if (this.sessionId === id && this.agent !== null) {
+      this.push('info', '已经是当前会话')
+      this.requestRender()
+      return
+    }
     let events = []
     let header
     try {
@@ -489,19 +494,38 @@ export class InkApp {
     } catch {
       // 读不到历史就只恢复会话本身
     }
+    // 本进程里已经活着（比如刚被这个 TUI 恢复过）：直接接上，不要重复 resume
+    const live = this.ctx.agents.get(id)
+    let handle
+    if (live === undefined) {
+      const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
+      try {
+        handle = await this.ctx.agents.resume({
+          resumeSessionId: id,
+          agentOptions: selection ? { ...selection } : undefined,
+        })
+      } catch (error) {
+        const message = describeError(error)
+        if (/already owned by an active write handle/.test(message)) {
+          this.push(
+            'error',
+            `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边，再用 /resume 重新选择`,
+          )
+          this.requestRender()
+          return
+        }
+        throw error
+      }
+    }
     await this.resetAgent()
     this.entries = []
     this.usage = { input: 0, output: 0 }
     this.toolEntries = new Map()
     this.current = null
-    const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
-    this.handle = await this.ctx.agents.resume({
-      resumeSessionId: id,
-      agentOptions: selection ? { ...selection } : undefined,
-    })
-    this.agent = this.handle.agent
+    this.agent = handle?.agent ?? live
     this.session = this.agent.session
     this.sessionId = id
+    this.handle = handle ?? null
     this.refreshGit()
     if (events.length === 0) {
       const local = this.session.snapshotEvents?.()
@@ -509,7 +533,8 @@ export class InkApp {
     }
     for (const event of events) this.replayEvent(event)
     const project = (header?.cwd ?? this.currentCwd()).split('/').filter((part) => part !== '').pop() ?? ''
-    this.push('info', `已恢复会话 ${shortId(id)} · ${project} · 历史 ${events.length} 条，继续输入即可`)
+    const verb = live === undefined ? '已恢复会话' : '已接上正在运行的会话'
+    this.push('info', `${verb} ${shortId(id)} · ${project} · 历史 ${events.length} 条，继续输入即可`)
     this.requestRender()
   }
 
