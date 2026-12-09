@@ -69,6 +69,8 @@ export class PiHost {
         return lines.map((line, index) => (index === cursor.row ? insertMarker(line, cursor.col) : line))
       },
       invalidate: () => {},
+      // 鼠标事件（点击/滚轮）交给 InkApp：picker 打开时用于点选
+      handleMouse: (event) => app.handleMouse(event),
     }
     this.adapter = adapter
     this.tui.setLayoutRoot(adapter)

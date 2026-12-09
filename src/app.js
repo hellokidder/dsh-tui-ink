@@ -1017,6 +1017,10 @@ export class InkApp {
     const pages = Math.max(1, Math.ceil(items.length / visible))
     const page = Math.min(Math.floor(picker.index / visible), pages - 1)
     const start = page * visible
+    picker.renderStart = start
+    picker.renderVisible = visible
+    picker.itemHeight = itemHeight
+    picker.tabSplitX = 2 + visibleWidth(' 本工作区 ') + 1
     const slice = items.slice(start, start + visible)
 
     const padRight = (text, width) => text + ' '.repeat(Math.max(0, width - visibleWidth(text)))
@@ -1085,6 +1089,48 @@ export class InkApp {
     while (lines.length < rows - 1) lines.push('')
     lines.push(truncateText(` ${dim('数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · Esc 取消')}`, cols))
     return { lines: lines.slice(0, rows), cursor: null }
+  }
+
+  /** 鼠标：picker 打开时点击某行直接打开，点 Tab 切换（手机端点按）。 */
+  handleMouse(event) {
+    if (process.env.DSH_TUI_INK_DEBUG === '1') {
+      try {
+        appendFileSync('/tmp/dsh-tui-ink-mouse.log', `${Date.now()} type=${event.type} x=${event.x} y=${event.y} picker=${this.picker !== null}\n`)
+      } catch {
+        // ignore
+      }
+    }
+    const picker = this.picker
+    if (picker === null) return undefined
+    if (event.type === 'wheel') {
+      const delta = event.wheelDelta ?? 0
+      const items = this.pickerItems()
+      picker.index = Math.min(Math.max(0, picker.index + (delta > 0 ? 1 : -1)), Math.max(0, items.length - 1))
+      this.requestRender()
+      return { handled: true, render: true }
+    }
+    if (event.type !== 'click' && event.type !== 'press') return undefined
+    const items = this.pickerItems()
+    if (items.length === 0) return undefined
+    // 第二行是 Tab
+    if (event.y === 1) {
+      picker.tab = event.x < (picker.tabSplitX ?? 13) ? 'workspace' : 'all'
+      picker.index = 0
+      this.requestRender()
+      return { handled: true, render: true }
+    }
+    // 列表从第 5 行开始（标题/Tab/搜索/分隔线）
+    const row = event.y - 4
+    if (row < 0) return undefined
+    const index = (picker.renderStart ?? 0) + Math.floor(row / (picker.itemHeight ?? 1))
+    if (index < 0 || index >= items.length) return undefined
+    const item = items[index]
+    this.picker = null
+    void this.resumeSession(item.id).catch((error) => {
+      this.push('error', `恢复失败：${describeError(error)}`)
+      this.requestRender()
+    })
+    return { handled: true, render: true }
   }
 
   /** 选择器的按键分发。 */
@@ -1368,6 +1414,8 @@ export class InkApp {
    * 否则 Ghostty 这类开了事件类型的终端会把一次按键投递两遍 —— 表现为 "aa"）。
    */
   handleGlobalInput(data) {
+    // 鼠标序列交给 pi-tui 解析（再由适配器派发到 handleMouse）
+    if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(data)) return false
     if (this.picker !== null) {
       this.handlePickerKey(data)
       return true
@@ -1686,6 +1734,18 @@ export class InkApp {
    */
   handleViewportInput(data) {
     const wheel = /^\x1b\[<(\d+);\d+;\d+[Mm]$/.exec(data)
+    if (this.picker !== null && wheel !== null) {
+      const button = Number(wheel[1])
+      const items = this.pickerItems()
+      // 只有滚轮（64/65）归我们；其它鼠标事件（点击）放行给 pi-tui 派发
+      if (button === 64 || button === 65) {
+        if (button === 64) this.picker.index = Math.max(0, this.picker.index - 1)
+        else this.picker.index = Math.min(Math.max(0, items.length - 1), this.picker.index + 1)
+        this.requestRender()
+        return true
+      }
+      return false
+    }
     if (wheel !== null) {
       const button = Number(wheel[1])
       if (button === 64) {
