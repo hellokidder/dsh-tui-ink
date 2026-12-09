@@ -31,11 +31,22 @@ import {
 
 const MAX_ENTRIES = 3000
 
+/** 简单的模糊匹配：query 的字符按顺序出现在 text 里即可。 */
+function fuzzyMatch(query, text) {
+  if (query === '') return true
+  let index = 0
+  for (const ch of text) {
+    if (ch === query[index]) index += 1
+    if (index === query.length) return true
+  }
+  return false
+}
+
 /** 本地命令的补全描述（`/` 菜单里显示）。 */
 const LOCAL_COMMANDS = [
   { name: 'help', description: '显示命令' },
   { name: 'model', description: '当前模型' },
-  { name: 'resume', description: '恢复历史会话' },
+  { name: 'resume', description: '选择会话（全屏 picker）' },
   { name: 'yield', description: '让出会话给其它窗口' },
   { name: 'logs', description: '查看 console 日志（TUI 期间被重定向）' },
   { name: 'reload', description: '热重载插件' },
@@ -112,6 +123,7 @@ export class InkApp {
     this.observeTimer = null
     this.takeoverTimer = null
     this.pendingQueue = []
+    this.picker = null
     this.lastActivity = Date.now()
     this.idleYieldSeconds = Number(process.env.DSH_TUI_INK_IDLE_YIELD ?? '0') || 0
     this.whaleTimer = null
@@ -351,28 +363,16 @@ export class InkApp {
         this.scroll = 0
         break
       case 'resume': {
+        if (argument.trim() === '') {
+          await this.openPicker()
+          break
+        }
         const sessions = await this.listSessions()
         const force = /(?:^|\s)--?force(?:\s|$)/.test(argument)
         const observe = /(?:^|\s)--?observe(?:\s|$)/.test(argument)
         const cleaned = argument.replace(/(?:^|\s)--?(?:force|observe)(?:\s|$)/g, ' ').trim()
-        if (cleaned === '' && !force) {
-          if (sessions.length === 0) {
-            this.push('info', '没有可恢复的会话')
-            break
-          }
-          this.resumeList = sessions
-          const pad = (value) => String(value).padStart(2, '0')
-          for (const [index, record] of sessions.slice(0, 10).entries()) {
-            const header = record.header
-            const when = new Date(header.createdAt ?? 0)
-            const project = (header.cwd ?? '').split('/').filter((part) => part !== '').pop() ?? ''
-            const name = typeof record.title === 'string' && record.title !== '' ? truncateText(record.title, 34) : shortId(header.id)
-            this.push(
-              'info',
-              `${index + 1}) ${name} · ${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())} · ${project}${record.live ? ' · live' : ''}`,
-            )
-          }
-          this.push('info', `/resume <序号|id> 恢复；共 ${sessions.length} 个会话`)
+        if (cleaned === '') {
+          await this.openPicker()
           break
         }
         let target = cleaned
@@ -501,6 +501,23 @@ export class InkApp {
 
   // ── 事件 → 条目 ─────────────────────────────────────────────────────────
 
+  /** 从投影缓存里读标题和运行状态（避免为了列表去折每条会话的日志）。 */
+  cachedSessionInfo(id) {
+    const file = join(this.dshHome(), 'storages', 'session_projcache', 'sessions', `${id}.json`)
+    try {
+      const data = JSON.parse(readFileSync(file, 'utf8'))
+      const rows = data?.record?.rows ?? {}
+      const title = rows.title?.val
+      const open = rows.turnBoundary?.val?.openTurnStartSeq
+      return {
+        title: typeof title === 'string' && title !== '' ? title : undefined,
+        running: open !== undefined && open !== null,
+      }
+    } catch {
+      return undefined
+    }
+  }
+
   /** 列出可恢复的顶层会话（优先 sessionQuery，退回 sessionPersistence）。 */
   async listSessions() {
     const records = []
@@ -527,17 +544,23 @@ export class InkApp {
     const list = records
       .filter((record) => record.header?.origin !== 'subagent')
       .sort((a, b) => (b.header?.createdAt ?? 0) - (a.header?.createdAt ?? 0))
-    // 批量折出标题（dsh-session-title 的投影），失败就退回短 id
-    if (typeof query?.readTitleSnapshots === 'function' && list.length > 0) {
+    // 标题/运行状态优先读投影缓存（快）；只有缓存缺失的前 20 条才回退折日志
+    for (const record of list) {
+      const info = this.cachedSessionInfo(record.header.id)
+      if (info?.title !== undefined) record.title = info.title
+      if (info?.running === true) record.running = true
+    }
+    const missing = list.filter((record) => record.title === undefined).slice(0, 20)
+    if (missing.length > 0 && typeof query?.readTitleSnapshots === 'function') {
       try {
-        const results = await query.readTitleSnapshots(list.map((record) => record.header.id))
+        const results = await query.readTitleSnapshots(missing.map((record) => record.header.id))
         const titles = new Map()
         for (const result of results) {
           if (result?.status !== 'fulfilled') continue
           const title = result.value?.title?.title
           if (typeof title === 'string' && title !== '') titles.set(String(result.sessionId), title)
         }
-        for (const record of list) {
+        for (const record of missing) {
           const title = titles.get(String(record.header.id))
           if (title !== undefined) record.title = title
         }
@@ -912,6 +935,173 @@ export class InkApp {
     this.requestRender()
   }
 
+  /** 打开会话选择器（全屏 modal，两个 Tab + 模糊搜索）。 */
+  async openPicker() {
+    this.picker = { tab: 'workspace', query: '', index: 0, items: [], loading: true, pageSize: 10 }
+    this.requestRender()
+    const list = await this.listSessions()
+    if (this.picker === null) return
+    this.picker.items = list.map((record) => ({
+      id: String(record.header.id),
+      title: record.title ?? shortId(record.header.id),
+      cwd: record.header.cwd ?? '',
+      createdAt: record.header.createdAt ?? 0,
+      live: record.live === true,
+      running: record.running === true,
+    }))
+    this.picker.loading = false
+    this.requestRender()
+  }
+
+  /** 选择器当前可见的条目（Tab 过滤 + 模糊搜索）。 */
+  pickerItems() {
+    const picker = this.picker
+    const cwd = this.currentCwd()
+    let items = picker.items.filter((item) => picker.tab === 'all' || item.cwd === cwd)
+    const query = picker.query.trim().toLowerCase()
+    if (query !== '') {
+      items = items.filter(
+        (item) => fuzzyMatch(query, item.title.toLowerCase()) || fuzzyMatch(query, item.cwd.toLowerCase()) || item.id.includes(query),
+      )
+    }
+    return items
+  }
+
+  /** 画选择器：标题 / 两个 Tab / 搜索框 / 列表 / 页脚。 */
+  renderPicker(cols, rows) {
+    const picker = this.picker
+    const items = this.pickerItems()
+    const maxIndex = Math.max(0, items.length - 1)
+    picker.index = Math.min(Math.max(0, picker.index), maxIndex)
+    const chrome = 5
+    const visible = Math.max(1, rows - chrome)
+    picker.pageSize = visible
+    const pages = Math.max(1, Math.ceil(items.length / visible))
+    const page = Math.min(Math.floor(picker.index / visible), pages - 1)
+    const start = page * visible
+    const slice = items.slice(start, start + visible)
+    const active = (text) => bold(cyan(` ${text} `))
+    const idle = (text) => dim(` ${text} `)
+    const lines = []
+    lines.push(truncateText(` ${bold('选择会话')}  ${items.length} 个 · 第 ${page + 1}/${pages} 页`, cols))
+    lines.push(
+      truncateText(
+        picker.tab === 'workspace'
+          ? `${active('本工作区')}${idle('全部对话')}`
+          : `${idle('本工作区')}${active('全部对话')}`,
+        cols,
+      ),
+    )
+    lines.push(truncateText(` 过滤：${picker.query}${dim('▌')}`, cols))
+    if (picker.loading) {
+      while (lines.length < rows - 1) lines.push('')
+      lines.push(dim(' 加载中…'))
+      return { lines: lines.slice(0, rows), cursor: null }
+    }
+    for (let i = 0; i < visible; i++) {
+      const item = slice[i]
+      if (item === undefined) {
+        lines.push('')
+        continue
+      }
+      const selected = start + i === picker.index
+      const number = String(start + i + 1).padStart(2)
+      const status = item.running ? red('运行中') : item.live ? green('本机') : dim('空闲')
+      const dir = item.cwd.split('/').filter((part) => part !== '').pop() ?? ''
+      const titleWidth = Math.max(8, cols - 26 - dir.length)
+      const title = truncateText(item.title, titleWidth)
+      const row = `${selected ? cyan('❯') : ' '} ${dim(number)}) ${selected ? bold(title) : title}  ${dim(dir)}  ${status}`
+      lines.push(truncateText(row, cols))
+    }
+    while (lines.length < rows - 1) lines.push('')
+    lines.push(truncateText(` ${dim('数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · Esc 取消')}`, cols))
+    return { lines: lines.slice(0, rows), cursor: null }
+  }
+
+  /** 选择器的按键分发。 */
+  handlePickerKey(data) {
+    const picker = this.picker
+    if (matchesKey(data, 'escape')) {
+      this.picker = null
+      this.requestRender()
+      return
+    }
+    if (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab')) {
+      picker.tab = picker.tab === 'workspace' ? 'all' : 'workspace'
+      picker.index = 0
+      this.requestRender()
+      return
+    }
+    if (picker.query === '' && matchesKey(data, 'left')) {
+      picker.tab = picker.tab === 'workspace' ? 'all' : 'workspace'
+      picker.index = 0
+      this.requestRender()
+      return
+    }
+    if (picker.query === '' && matchesKey(data, 'right')) {
+      picker.tab = picker.tab === 'workspace' ? 'all' : 'workspace'
+      picker.index = 0
+      this.requestRender()
+      return
+    }
+    const items = this.pickerItems()
+    if (matchesKey(data, 'up')) {
+      picker.index = Math.max(0, picker.index - 1)
+      this.requestRender()
+      return
+    }
+    if (matchesKey(data, 'down')) {
+      picker.index = Math.min(Math.max(0, items.length - 1), picker.index + 1)
+      this.requestRender()
+      return
+    }
+    if (matchesKey(data, 'pageup')) {
+      picker.index = Math.max(0, picker.index - picker.pageSize)
+      this.requestRender()
+      return
+    }
+    if (matchesKey(data, 'pagedown')) {
+      picker.index = Math.min(Math.max(0, items.length - 1), picker.index + picker.pageSize)
+      this.requestRender()
+      return
+    }
+    if (matchesKey(data, 'backspace')) {
+      picker.query = picker.query.slice(0, -1)
+      picker.index = 0
+      this.requestRender()
+      return
+    }
+    if (matchesKey(data, 'enter')) {
+      const item = items[picker.index]
+      this.picker = null
+      if (item !== undefined) {
+        void this.resumeSession(item.id).catch((error) => {
+          this.push('error', `恢复失败：${describeError(error)}`)
+          this.requestRender()
+        })
+      }
+      return
+    }
+    // 数字直选：搜索框为空时，1-9 直接打开对应行
+    if (picker.query === '' && /^[1-9]$/.test(data)) {
+      const item = items[Number(data) - 1]
+      this.picker = null
+      if (item !== undefined) {
+        void this.resumeSession(item.id).catch((error) => {
+          this.push('error', `恢复失败：${describeError(error)}`)
+          this.requestRender()
+        })
+      }
+      return
+    }
+    // 其余可见字符进搜索框
+    if (!data.startsWith('\u001b')) {
+      picker.query += data.replace(/[\r\n]+/g, ' ')
+      picker.index = 0
+      this.requestRender()
+    }
+  }
+
   /** 让出当前会话：释放写句柄（锁），然后以只读观察者身份继续留在会话里。 */
   async yieldSession(reason) {
     if (this.agent === null) return false
@@ -1109,6 +1299,10 @@ export class InkApp {
    * 否则 Ghostty 这类开了事件类型的终端会把一次按键投递两遍 —— 表现为 "aa"）。
    */
   handleGlobalInput(data) {
+    if (this.picker !== null) {
+      this.handlePickerKey(data)
+      return true
+    }
     if (process.env.DSH_TUI_INK_DEBUG === '1') {
       try {
         appendFileSync('/tmp/dsh-tui-ink-raw.log', `${Date.now()} ${JSON.stringify(data)}\n`)
@@ -1634,6 +1828,7 @@ export class InkApp {
    * @returns lines（每行文本）与光标位置（0 起，modal 打开时为 null）。
    */
   renderFrame(cols, rows) {
+    if (this.picker !== null) return this.renderPicker(cols, rows)
     const modalLines = this.modal === null ? [] : this.modalText()
     const card = this.composerStyle === 'card'
     const editorView = this.modal === null && this.editor !== null ? this.editorRender(cols) : null
