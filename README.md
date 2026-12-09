@@ -102,8 +102,9 @@ DSH 的会话是单写者：`<会话目录>/session.lock` 的内核 flock 由持
 
 - `/yield`：释放写句柄（dispose agent），TUI 留在会话里变成**只读观察者**（👁 观测中），
   其它窗口立刻可以写入；
-- `/resume <id> --observe`：不管当前是谁持有，先以只读方式跟随（读句柄不占锁），
+- 在选择器里 **Enter 一个被占用的会话**：自动进入只读观测（读句柄不占锁），
   输入的消息先**排队**（状态行显示 🕐 排队 N），并写 `handoff.request.json` 请求交接；
+  想直接抢过来就按 `!`（或 `/takeover`）；
 - 交接成功的条件：持有者释放锁（App 里切走该会话、关闭 App，或另一个 TUI 执行 `/yield`/退出），
   一旦锁空闲，TUI 每 600ms 重试 `agents.resume`，成功后自动接管并把排队消息按顺序发出；
 - `DSH_TUI_INK_IDLE_YIELD=60`：空闲 N 秒自动让出（默认关闭），让 App 随时能写；
@@ -215,8 +216,9 @@ keybind = cmd+a=text:\x01     # 直接发 Ctrl+A，确定性最高
 
 `/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/style` `/aspect` `/fill` `/quit`
 
-`/resume` 列出最近会话（序号 / 短 id / 时间 / 项目），`/resume 2` 或 `/resume <id>` 恢复：
-读会话历史重放转录，再 `ctx.agents.resume` 接上 agent，之后可以接着聊。
+`/resume` 打开会话选择器（全屏 modal，两个 Tab + 模糊搜索 + 更新时间排序）：
+选中后读历史重放转录，再 `ctx.agents.resume` 接上 agent，之后可以接着聊。
+被别的窗口占用时会自动转成只读观测+排队；`!` 或 `/takeover` 可以强占。
 
 `/reload` 触发宿主 HMR 原地重载插件；重载前会把当前会话写进 `$DSH_HOME/tui-ink-reload.json`，
 新实例启动时读到就自动 `/resume`，所以热重载**不丢对话**。

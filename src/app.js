@@ -120,7 +120,6 @@ export class InkApp {
     this.git = null
     this.gitTimer = null
     this.contextCache = { at: 0, value: null }
-    this.resumeList = undefined
     this.selection = null
     // 输入框样式：card（圆角卡片）或 plain（单行）；DSH_TUI_INK_COMPOSER 可覆盖
     this.composerStyle = process.env.DSH_TUI_INK_COMPOSER === 'plain' ? 'plain' : 'card'
@@ -381,37 +380,8 @@ export class InkApp {
         this.scroll = 0
         break
       case 'resume': {
-        if (argument.trim() === '') {
-          await this.openPicker()
-          break
-        }
-        const sessions = await this.listSessions()
-        const force = /(?:^|\s)--?force(?:\s|$)/.test(argument)
-        const observe = /(?:^|\s)--?observe(?:\s|$)/.test(argument)
-        const cleaned = argument.replace(/(?:^|\s)--?(?:force|observe)(?:\s|$)/g, ' ').trim()
-        if (cleaned === '') {
-          await this.openPicker()
-          break
-        }
-        let target = cleaned
-        // 序号永远按"刚拉到的列表"解析，避免没先跑 /resume 时把 "2" 当成 session id
-        const shown = sessions.slice(0, 10)
-        if (/^\d+$/.test(target)) {
-          const record = shown[Number.parseInt(target, 10) - 1]
-          if (record === undefined) {
-            this.push('error', `没有第 ${target} 个会话（列表里共 ${shown.length} 个，总计 ${sessions.length} 个）`)
-            break
-          }
-          target = String(record.header.id)
-        } else {
-          const match = sessions.find((record) => String(record.header.id).startsWith(target))
-          if (match !== undefined) target = String(match.header.id)
-        }
-        try {
-          await this.resumeSession(target, { force, observe })
-        } catch (error) {
-          this.push('error', `恢复失败：${describeError(error)}`)
-        }
+        // 统一走选择器：不再支持 /resume <n|id> 与 --force/--observe
+        await this.openPicker()
         break
       }
       case 'yield': {
@@ -682,22 +652,14 @@ export class InkApp {
               agentOptions: selection ? { ...selection } : undefined,
             })
           } else {
-            if (options.observe === true) {
-              // 只读观测 + 排队：对方让出后自动接管
-              await this.startObserving(id)
-              this.requestTakeover()
-              this.push('info', `已进入观测模式（${shortId(id)}）；输入内容会先排队，等对方让出后自动发送`)
-              this.requestRender()
-              return
-            }
             if (holders.length > 0) {
               const who = holders.map((pid) => `${pid}（${this.processCommand(pid)}）`).join('、')
               this.push(
                 'error',
-                `会话 ${shortId(id)} 正被进程 ${who} 占用；关掉那个窗口，或用 /resume ${shortId(id)} --force 结束它，或 /resume ${shortId(id)} --observe 只读排队`,
+                `会话 ${shortId(id)} 正被进程 ${who} 占用；关掉那个窗口，或用 /takeover 强占`,
               )
             } else {
-              this.push('error', `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边再恢复，或加 --observe 只读排队`)
+              this.push('error', `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边再恢复，或用 /takeover 强占`)
             }
             this.requestRender()
             return
@@ -1245,10 +1207,7 @@ export class InkApp {
     if (index < 0 || index >= items.length) return undefined
     const item = items[index]
     this.closePicker()
-    void this.resumeSession(item.id).catch((error) => {
-      this.push('error', `恢复失败：${describeError(error)}`)
-      this.requestRender()
-    })
+    void this.openFromPicker(item)
     return { handled: true, render: true }
   }
 
@@ -1309,12 +1268,7 @@ export class InkApp {
     if (matchesKey(data, 'enter')) {
       const item = items[picker.index]
       this.closePicker()
-      if (item !== undefined) {
-        void this.resumeSession(item.id).catch((error) => {
-          this.push('error', `恢复失败：${describeError(error)}`)
-          this.requestRender()
-        })
-      }
+      if (item !== undefined) void this.openFromPicker(item)
       return
     }
     // ! 强占：搜索框为空时，对高亮行执行 takeover
@@ -1330,18 +1284,41 @@ export class InkApp {
     if (picker.query === '' && /^[1-9]$/.test(data)) {
       const item = items[Number(data) - 1]
       this.closePicker()
-      if (item !== undefined) {
-        void this.resumeSession(item.id).catch((error) => {
-          this.push('error', `恢复失败：${describeError(error)}`)
-          this.requestRender()
-        })
-      }
+      if (item !== undefined) void this.openFromPicker(item)
       return
     }
     // 其余可见字符进搜索框
     if (!data.startsWith('\u001b')) {
       picker.query += data.replace(/[\r\n]+/g, ' ')
       picker.index = 0
+      this.requestRender()
+    }
+  }
+
+  /** 从选择器打开一个会话：被别的进程占用时进入只读观测 + 排队。 */
+  async openFromPicker(item) {
+    const picker = this.picker
+    const ownerPid = picker?.owners?.get(item.id)
+    const occupied = ownerPid !== undefined && ownerPid !== process.pid
+    if (occupied) {
+      await this.startObserving(item.id)
+      this.requestTakeover()
+      this.push('info', `会话被另一个窗口占用，已进入观测模式（输入会排队）；对方让出后自动接管，或用 /takeover 强占`)
+      this.requestRender()
+      return
+    }
+    try {
+      await this.resumeSession(item.id)
+    } catch (error) {
+      // 探测不到占用者时，按 writer-held 兜底转观测
+      if (/already owned by an active write handle/.test(describeError(error))) {
+        await this.startObserving(item.id)
+        this.requestTakeover()
+        this.push('info', '会话被另一个窗口占用，已进入观测模式（输入会排队）')
+        this.requestRender()
+        return
+      }
+      this.push('error', `恢复失败：${describeError(error)}`)
       this.requestRender()
     }
   }
