@@ -37,6 +37,7 @@ const LOCAL_COMMANDS = [
   { name: 'model', description: '当前模型' },
   { name: 'resume', description: '恢复历史会话' },
   { name: 'yield', description: '让出会话给其它窗口' },
+  { name: 'logs', description: '查看 console 日志（TUI 期间被重定向）' },
   { name: 'reload', description: '热重载插件' },
   { name: 'orca', description: '播放虎鲸动画' },
   { name: 'style', description: '输入框样式 card/plain' },
@@ -340,7 +341,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /resume /yield /reload /orca /style /aspect /fill /quit')
+        this.push('info', '可用命令：/help /model /clear /new /resume /yield /logs /reload /orca /style /aspect /fill /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -402,6 +403,17 @@ export class InkApp {
         }
         const id = this.sessionId
         await this.yieldSession(`已让出会话 ${shortId(id)}；其它窗口现在可以写入，你输入内容时会自动请求接管`)
+        break
+      }
+      case 'logs': {
+        const file = join(this.dshHome(), 'tui-ink-console.log')
+        try {
+          const lines = readFileSync(file, 'utf8').trim().split('\n').filter((line) => line !== '').slice(-10)
+          if (lines.length === 0) this.push('info', 'console 日志是空的')
+          for (const line of lines) this.push('info', line)
+        } catch {
+          this.push('info', 'console 日志不存在（TUI 运行期间的 console.* 会写进这里）')
+        }
         break
       }
       case 'reload': {

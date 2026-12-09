@@ -57,6 +57,13 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 真要还原 App 那种抗锯齿圆点，靠字符做不到——需要 Sixel / Kitty 图形协议直接贴像素，
 那是另一条实现路线（目前没做）。
 
+## console 输出不会弄花界面
+
+TUI 运行期间 `console.*` 会被重定向到 `$DSH_HOME/tui-ink-console.log`，用 `/logs` 查看最近 10 条。
+dsh 有些插件会直接 `console.warn`（例如 `llm-deepseek-api-key` 在模型目录有问题时），
+在 alt-screen 下这些字节会落在输入框附近，看起来像多出一行乱码 —— 现在统一收进日志文件。
+退出 TUI 时会恢复 console。
+
 ## 会话交接（TUI ↔ App）
 
 DSH 的会话是单写者：`<会话目录>/session.lock` 的内核 flock 由持有进程维持，没有过期。

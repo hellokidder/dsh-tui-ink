@@ -1,4 +1,5 @@
 import { InkApp } from './src/app.js'
+import { captureConsole } from './src/console-capture.js'
 import { PiHost } from './src/pi-host.js'
 import { applyPeer } from './src/peer.js'
 
@@ -21,6 +22,7 @@ export function apply(ctx, config) {
     applyPeer(ctx, config)
     return
   }
+  const restoreConsole = captureConsole(ctx.get('profileContext')?.home)
   ctx.effect(() => {
     const app = new InkApp(ctx, config)
     // 默认用 pi-tui 做渲染宿主（alt-screen + 差分刷新）；
@@ -31,6 +33,9 @@ export function apply(ctx, config) {
       ctx.get('appExit')?.(1)
     })
     // disposer 一定跑在进程退出/热重载之前，终端必须在这里还回去。
-    return () => app.shutdown()
+    return () => {
+      void app.shutdown()
+      restoreConsole()
+    }
   }, 'dsh-tui-ink.render')
 }
