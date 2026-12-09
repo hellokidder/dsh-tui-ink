@@ -1088,7 +1088,7 @@ export class InkApp {
       this.modal === null
         ? this.selectionRange() !== null
           ? 'Ctrl+C 复制 · Shift+←/→ 扩选 · Esc 取消'
-          : 'Enter 发送 · Ctrl+A 全选 · ↑↓ 翻历史'
+          : 'Enter 发送 · ⇧Enter 换行 · Ctrl+A 全选 · /help'
         : this.modal.type === 'approval'
           ? 'y 允许 · n 拒绝 · Esc 取消'
           : '输入序号回车 · Esc 跳过'

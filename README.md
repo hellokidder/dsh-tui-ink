@@ -77,7 +77,7 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 输入框支持多行：
 
 - **粘贴**走 bracketed paste（`CSI 200~`），换行原样进输入框，不会被当成"发送"；
-- `Ctrl+J` 手动换行，`Enter` 仍然是发送；
+- `Shift+Enter` 换行（需要终端支持 kitty 键盘协议：Ghostty / Kitty / WezTerm），`Ctrl+J` 是通用兜底；`Enter` 仍然是发送；
 - 输入框最多显示 8 行，跟随光标滚动，卡片自动变高；多行时 `↑`/`↓` 移动光标而不是翻历史；
 - `Home`/`End` 作用于当前行。
 

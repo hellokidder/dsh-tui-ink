@@ -186,6 +186,10 @@ function csiKey(params, final) {
     const event = Number.parseInt(eventField ?? '1', 10)
     if (event === 3) return { type: 'ignore' } // 松开：忽略
     const bits = mod - 1
+    // Enter / Shift+Enter：Shift 时插入换行，否则发送
+    if (codepoint === 13 || codepoint === 10) {
+      return (bits & 1) !== 0 ? { type: 'newline' } : { type: 'enter' }
+    }
     const ch = Number.isFinite(codepoint) ? String.fromCodePoint(codepoint) : ''
     if ((bits & 8) !== 0) {
       // Super（macOS 的 Cmd）
