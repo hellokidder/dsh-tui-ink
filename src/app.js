@@ -31,6 +31,22 @@ import {
 
 const MAX_ENTRIES = 3000
 
+/** 把时间戳格式化成"刚刚 / 5m / 3h / 昨天 / 12-09"。 */
+function relativeTime(time, now = Date.now()) {
+  if (!Number.isFinite(time) || time <= 0) return ''
+  const diff = Math.max(0, now - time)
+  const minutes = Math.floor(diff / 60000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}h`
+  const days = Math.floor(hours / 24)
+  if (days < 7) return `${days}d`
+  const date = new Date(time)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 /** 简单的模糊匹配：query 的字符按顺序出现在 text 里即可。 */
 function fuzzyMatch(query, text) {
   if (query === '') return true
@@ -541,9 +557,25 @@ export class InkApp {
         }
       }
     }
-    const list = records
-      .filter((record) => record.header?.origin !== 'subagent')
-      .sort((a, b) => (b.header?.createdAt ?? 0) - (a.header?.createdAt ?? 0))
+    const list = records.filter((record) => record.header?.origin !== 'subagent')
+    // 最后写入时间直接取会话日志的 mtime（一次 glob 建表，不逐条 stat）
+    const updated = new Map()
+    try {
+      for (const file of globSync(join(this.dshHome(), 'sessions', '*', '*', 'session.v4.jsonl.zstd'))) {
+        const id = file.split('/').slice(-2)[0]
+        try {
+          updated.set(id, statSync(file).mtimeMs)
+        } catch {
+          // 文件刚好被删就跳过
+        }
+      }
+    } catch {
+      // 没有会话目录就用创建时间
+    }
+    for (const record of list) {
+      record.updatedAt = updated.get(String(record.header.id)) ?? record.header.createdAt ?? 0
+    }
+    list.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
     // 标题/运行状态优先读投影缓存（快）；只有缓存缺失的前 20 条才回退折日志
     for (const record of list) {
       const info = this.cachedSessionInfo(record.header.id)
@@ -941,14 +973,17 @@ export class InkApp {
     this.requestRender()
     const list = await this.listSessions()
     if (this.picker === null) return
-    this.picker.items = list.map((record) => ({
-      id: String(record.header.id),
-      title: record.title ?? shortId(record.header.id),
-      cwd: record.header.cwd ?? '',
-      createdAt: record.header.createdAt ?? 0,
-      live: record.live === true,
-      running: record.running === true,
-    }))
+    this.picker.items = list
+      .map((record) => ({
+        id: String(record.header.id),
+        title: record.title ?? shortId(record.header.id),
+        cwd: record.header.cwd ?? '',
+        createdAt: record.header.createdAt ?? 0,
+        updatedAt: record.updatedAt ?? record.header.createdAt ?? 0,
+        live: record.live === true,
+        running: record.running === true,
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
     this.picker.loading = false
     this.requestRender()
   }
@@ -967,51 +1002,85 @@ export class InkApp {
     return items
   }
 
-  /** 画选择器：标题 / 两个 Tab / 搜索框 / 列表 / 页脚。 */
+  /** 画选择器：标题 / 两个 Tab / 搜索框 / 分隔线 / 列表 / 页脚。 */
   renderPicker(cols, rows) {
     const picker = this.picker
     const items = this.pickerItems()
     const maxIndex = Math.max(0, items.length - 1)
     picker.index = Math.min(Math.max(0, picker.index), maxIndex)
-    const chrome = 5
-    const visible = Math.max(1, rows - chrome)
+    const now = Date.now()
+    const wide = cols >= 72
+    const itemHeight = wide ? 1 : 2
+    const chrome = 6
+    const visible = Math.max(1, Math.floor((rows - chrome) / itemHeight))
     picker.pageSize = visible
     const pages = Math.max(1, Math.ceil(items.length / visible))
     const page = Math.min(Math.floor(picker.index / visible), pages - 1)
     const start = page * visible
     const slice = items.slice(start, start + visible)
-    const active = (text) => bold(cyan(` ${text} `))
-    const idle = (text) => dim(` ${text} `)
+
+    const padRight = (text, width) => text + ' '.repeat(Math.max(0, width - visibleWidth(text)))
+    const padLeft = (text, width) => ' '.repeat(Math.max(0, width - visibleWidth(text))) + text
+    const tabs =
+      (picker.tab === 'workspace' ? bold(cyan(' 本工作区 ')) : dim(' 本工作区 ')) +
+      dim('│') +
+      (picker.tab === 'all' ? bold(cyan(' 全部对话 ')) : dim(' 全部对话 '))
+
     const lines = []
-    lines.push(truncateText(` ${bold('选择会话')}  ${items.length} 个 · 第 ${page + 1}/${pages} 页`, cols))
-    lines.push(
-      truncateText(
-        picker.tab === 'workspace'
-          ? `${active('本工作区')}${idle('全部对话')}`
-          : `${idle('本工作区')}${active('全部对话')}`,
-        cols,
-      ),
-    )
-    lines.push(truncateText(` 过滤：${picker.query}${dim('▌')}`, cols))
+    // 标题行：左边名字，右边页码
+    const pageLabel = dim(`第 ${page + 1}/${pages} 页`)
+    const titleLeft = ` ${bold('会话')} ${dim(`· ${items.length} 个 · 按更新时间`)}`
+    lines.push(truncateText(titleLeft + ' '.repeat(Math.max(1, cols - visibleWidth(titleLeft) - visibleWidth(pageLabel) - 1)) + pageLabel, cols))
+    // Tab 行
+    lines.push(truncateText(`  ${tabs}`, cols))
+    // 搜索行
+    const queryText = picker.query === '' ? dim('输入名称筛选') : picker.query
+    lines.push(truncateText(` ${dim('⌕')} ${queryText}${dim('▌')}`, cols))
+    // 分隔线
+    lines.push(dim(` ${'─'.repeat(Math.max(1, cols - 2))}`))
+
     if (picker.loading) {
+      lines.push(dim('  加载中…'))
       while (lines.length < rows - 1) lines.push('')
-      lines.push(dim(' 加载中…'))
+      lines.push(truncateText(` ${dim('Esc 取消')}`, cols))
       return { lines: lines.slice(0, rows), cursor: null }
     }
+    if (items.length === 0) {
+      lines.push(dim('  没有匹配的会话'))
+      while (lines.length < rows - 1) lines.push('')
+      lines.push(truncateText(` ${dim('输入名称筛选 · Esc 取消')}`, cols))
+      return { lines: lines.slice(0, rows), cursor: null }
+    }
+
     for (let i = 0; i < visible; i++) {
       const item = slice[i]
       if (item === undefined) {
-        lines.push('')
+        for (let k = 0; k < itemHeight; k++) lines.push('')
         continue
       }
       const selected = start + i === picker.index
-      const number = String(start + i + 1).padStart(2)
+      const number = String(start + i + 1).padStart(2, '0')
+      const marker = selected ? cyan('❯') : ' '
+      const time = relativeTime(item.updatedAt, now)
       const status = item.running ? red('运行中') : item.live ? green('本机') : dim('空闲')
       const dir = item.cwd.split('/').filter((part) => part !== '').pop() ?? ''
-      const titleWidth = Math.max(8, cols - 26 - dir.length)
-      const title = truncateText(item.title, titleWidth)
-      const row = `${selected ? cyan('❯') : ' '} ${dim(number)}) ${selected ? bold(title) : title}  ${dim(dir)}  ${status}`
-      lines.push(truncateText(row, cols))
+      if (wide) {
+        const metaWidth = 2 + 12 + 2 + 6 + 2 + 11
+        const titleWidth = Math.max(8, cols - 5 - metaWidth)
+        const title = truncateText(item.title, titleWidth)
+        const row =
+          `${marker} ${dim(number)} ` +
+          `${selected ? bold(padRight(title, titleWidth)) : padRight(title, titleWidth)}` +
+          `  ${dim(padRight(truncateText(dir, 12), 12))}` +
+          `  ${padRight(status, 6)}` +
+          `  ${dim(padLeft(time, 11))}`
+        lines.push(truncateText(row, cols))
+      } else {
+        const titleWidth = Math.max(8, cols - 5)
+        lines.push(truncateText(`${marker} ${dim(number)} ${selected ? bold(truncateText(item.title, titleWidth)) : truncateText(item.title, titleWidth)}`, cols))
+        const meta = `${truncateText(dir, 14)} · ${status} · ${time}`
+        lines.push(truncateText(`      ${meta}`, cols))
+      }
     }
     while (lines.length < rows - 1) lines.push('')
     lines.push(truncateText(` ${dim('数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · Esc 取消')}`, cols))
