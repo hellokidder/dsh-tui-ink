@@ -5,7 +5,7 @@
  * 和原来的手写终端层相比：不再自己写 alt-screen/raw-mode/光标定位，
  * pi-tui 只重写变化的行（CSI 2026 原子刷新），长会话/流式渲染不会整屏闪。
  */
-import { CURSOR_MARKER, ProcessTerminal, TuiAltScreen } from '@earendil-works/pi-tui'
+import { CURSOR_MARKER, Editor, ProcessTerminal, TuiAltScreen } from '@earendil-works/pi-tui'
 import { charWidth } from './text.js'
 
 /** 在可见单元格 col 处插入 pi-tui 的光标标记（它负责定位硬件光标）。 */
@@ -41,6 +41,14 @@ export class PiHost {
 
   start() {
     const app = this.app
+    // 输入框交给 pi-tui 的 Editor（多行、软换行、历史、undo、粘贴都在里面）
+    const identity = (text) => text
+    this.editor = new Editor(
+      this.tui,
+      { borderColor: (text) => `\x1b[2m${text}\x1b[0m`, selectList: { selectedText: identity, description: identity, scrollInfo: identity, noMatch: identity } },
+      { paddingX: 0 },
+    )
+    app.attachEditor(this.editor)
     const adapter = {
       focused: true,
       render: (width) => {
@@ -72,5 +80,10 @@ export class PiHost {
 
   requestRender() {
     this.tui.requestRender()
+  }
+
+  /** 宿主直接写原始字节（例如 OSC 52 剪贴板）。 */
+  write(data) {
+    this.terminal.write(data)
   }
 }

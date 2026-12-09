@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { matchesKey } from '@earendil-works/pi-tui'
 import { KeyParser, Terminal } from './term.js'
 import { renderMarkdown } from './markdown.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
@@ -80,6 +81,7 @@ export class InkApp {
     this.whale = new WhalePlayer()
     this.host = options.host ?? null
     this.inputParser = null
+    this.editor = null
     this.whaleTimer = null
     this.whaleSplash = false
     this.whaleWasActive = false
@@ -230,16 +232,19 @@ export class InkApp {
     return this.agent
   }
 
-  async submit() {
-    const text = this.input.trim()
+  async submit(rawText) {
+    const source = rawText ?? (this.editor !== null ? this.editor.getText() : this.input)
+    const text = source.trim()
     if (text === '') return
     this.input = ''
+    if (this.editor !== null) this.editor.setText('')
     this.cursor = 0
     this.scroll = 0
     if (text.startsWith('/')) {
       await this.runCommand(text)
       return
     }
+    this.editor?.addToHistory?.(text)
     this.push('user', text)
     this.requestRender()
     try {
@@ -657,15 +662,72 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
-  /** pi-tui 模式下由宿主把原始输入喂进来。 */
-  feedInput(data) {
+  /** pi-tui 宿主创建好 Editor 后接进来：文本编辑交给它，全局键仍归我们。 */
+  attachEditor(editor) {
+    this.editor = editor
+    editor.onSubmit = (text) => {
+      void this.submit(text)
+    }
+    editor.onChange = () => this.requestRender()
+  }
+
+  ensureParser() {
     if (this.inputParser === null) {
       this.inputParser = new KeyParser({
         onKey: (key) => this.handleKey(key),
         onDevice: (params) => this.onDeviceReport(params),
       })
     }
-    this.inputParser.feedString(data)
+    return this.inputParser
+  }
+
+  /** pi-tui 模式下由宿主把原始输入喂进来。 */
+  feedInput(data) {
+    // 弹窗打开时输入归我们（审批 y/n、提问输入），Editor 不参与
+    if (this.modal !== null) {
+      this.ensureParser().feedString(data)
+      return
+    }
+    if (this.editor !== null) {
+      if (matchesKey(data, 'ctrl+c')) {
+        this.handleCtrl('c')
+        return
+      }
+      if (matchesKey(data, 'ctrl+a') || data === '\x01') {
+        this.copyAllInput()
+        return
+      }
+      if (matchesKey(data, 'escape') || data === '\x1b') {
+        this.handleEscape()
+        return
+      }
+      this.editor.focused = true
+      this.editor.handleInput(data)
+      this.requestRender()
+      return
+    }
+    this.ensureParser().feedString(data)
+  }
+
+  /** Editor 的行（去掉它自带的上下边框，由我们的卡片提供边框），并补上提示符。 */
+  editorRows(cols) {
+    if (this.editor === null) return []
+    const contentWidth = this.composerStyle === 'card' ? cols - 5 : cols - 1
+    // 前两格留给 "❯ " / "  "
+    const inner = Math.max(8, contentWidth - 2)
+    this.editor.focused = this.modal === null
+    const lines = this.editor.render(inner)
+    const content = lines.length >= 3 ? lines.slice(1, -1) : lines
+    return content.map((line, index) => `${index === 0 ? cyan('❯') : ' '} ${line}`)
+  }
+
+  /** 复制整个输入框内容（Editor 没有选区能力，Cmd+A 的过渡方案）。 */
+  copyAllInput() {
+    const text = this.editor !== null ? (this.editor.getExpandedText?.() ?? this.editor.getText()) : this.input
+    if (text === '') return
+    this.writeClipboard(text)
+    this.push('info', `已复制输入框内容 ${text.length} 个字符`)
+    this.requestRender()
   }
 
   /** 选中整个输入框（行首交给 Home）。 */
@@ -699,24 +761,29 @@ export class InkApp {
   }
 
   /** 复制到剪贴板：OSC 52 + macOS 的 pbcopy 兜底。 */
+  /** 写系统剪贴板：OSC 52 + macOS pbcopy 兜底。 */
+  writeClipboard(text) {
+    if (text === '') return
+    const base64 = Buffer.from(text, 'utf8').toString('base64')
+    if (typeof this.host?.write === 'function') this.host.write(`\x1b]52;c;${base64}\x07`)
+    else this.term.write(`\x1b]52;c;${base64}\x07`)
+    if (process.platform === 'darwin') {
+      try {
+        const child = spawn('pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'] })
+        child.on('error', () => {})
+        child.stdin.end(text)
+      } catch {
+        // 没有 pbcopy 就只靠 OSC 52
+      }
+    }
+  }
+
   copySelection() {
     const range = this.selectionRange()
     if (range === null) return false
     const text = this.input.slice(range.from, range.to)
     this.selection = null
-    if (text !== '') {
-      const base64 = Buffer.from(text, 'utf8').toString('base64')
-      this.term.write(`\x1b]52;c;${base64}\x07`)
-      if (process.platform === 'darwin') {
-        try {
-          const child = spawn('pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'] })
-          child.on('error', () => {})
-          child.stdin.end(text)
-        } catch {
-          // 没有 pbcopy 就只靠 OSC 52
-        }
-      }
-    }
+    this.writeClipboard(text)
     this.push('info', `已复制 ${text.length} 个字符`)
     this.requestRender()
     return true
@@ -880,20 +947,7 @@ export class InkApp {
         this.requestRender()
         return
       case 'escape':
-        if (this.selectionRange() !== null) {
-          this.clearSelection()
-          this.requestRender()
-          return
-        }
-        if (this.whale.active) {
-          this.whale.stop()
-          this.whaleSplash = false
-          this.requestRender()
-          return
-        }
-        this.input = ''
-        this.cursor = 0
-        this.requestRender()
+        this.handleEscape()
         return
       case 'ctrl':
         this.handleCtrl(key.name)
@@ -901,6 +955,25 @@ export class InkApp {
       default:
         return
     }
+  }
+
+  /** Esc：先收选区/动画，再清空输入。 */
+  handleEscape() {
+    if (this.selectionRange() !== null) {
+      this.clearSelection()
+      this.requestRender()
+      return
+    }
+    if (this.whale.active) {
+      this.whale.stop()
+      this.whaleSplash = false
+      this.requestRender()
+      return
+    }
+    this.input = ''
+    this.cursor = 0
+    if (this.editor !== null) this.editor.setText('')
+    this.requestRender()
   }
 
   handleCtrl(name) {
@@ -915,9 +988,10 @@ export class InkApp {
         this.requestRender()
         return
       }
-      if (this.input !== '') {
+      if (this.input !== '' || (this.editor !== null && this.editor.getText() !== '')) {
         this.input = ''
         this.cursor = 0
+        if (this.editor !== null) this.editor.setText('')
         this.requestRender()
         return
       }
@@ -929,7 +1003,8 @@ export class InkApp {
       return
     }
     if (name === 'a') {
-      this.selectAll()
+      if (this.editor !== null) this.copyAllInput()
+      else this.selectAll()
       return
     } else if (name === 'e') {
       this.cursor = this.input.length
@@ -1046,7 +1121,12 @@ export class InkApp {
   renderFrame(cols, rows) {
     const modalLines = this.modal === null ? [] : this.modalText()
     const card = this.composerStyle === 'card'
-    const inputBlock = this.modal === null ? this.composeInput(cols) : null
+    const inputBlock =
+      this.modal === null
+        ? this.editor !== null
+          ? { rows: this.editorRows(cols), cursorRow: 0, cursorCol: 0 }
+          : this.composeInput(cols)
+        : null
     const cardHeight = this.modal === null ? inputBlock.rows.length : modalLines.length
     // 卡片：头 1 + 状态 1 + 上框 1 + 输入 N + 下框 1 + 页脚 1；朴素版少两条框
     const bodyRows = Math.max(1, rows - cardHeight - (card ? 5 : 3))
@@ -1077,7 +1157,7 @@ export class InkApp {
     const clipped = lines.slice(0, rows)
     // 行首 " │ ❯ " 是 5 格 / " ❯ " 是 3 格；行索引 = 上方固定行 + 输入框内行号
     const cursor =
-      this.modal === null
+      this.modal === null && this.editor === null
         ? {
             row: (card ? 3 : 2) + bodyRows + inputBlock.cursorRow,
             col: (card ? 5 : 3) + inputBlock.cursorCol,

@@ -40,7 +40,10 @@ export function charWidth(cp) {
 
 export function textWidth(text) {
   let width = 0
-  for (const ch of text) width += charWidth(ch.codePointAt(0))
+  // 先去掉 ANSI/APC/OSC，避免把转义序列算成可见字符
+  for (const ch of String(text).replace(/\x1b\[[0-9;]*m|\x1b_[^\x07]*\x07|\x1b\][^\x07]*\x07/g, '')) {
+    width += charWidth(ch.codePointAt(0))
+  }
   return width
 }
 
@@ -81,8 +84,10 @@ export function wrapText(text, cols) {
 }
 
 /** 可见宽度：忽略 ANSI 转义序列。 */
+const ANSI_ANY = /\x1b\[[0-9;]*m|\x1b_[^\x07]*\x07|\x1b\][^\x07]*\x07/g
+
 export function visibleWidth(text) {
-  return textWidth(String(text).replace(/\x1b\[[0-9;]*m/g, ''))
+  return textWidth(String(text).replace(ANSI_ANY, ''))
 }
 
 /** 按单元格截取一段（start 是起始单元格，width 是宽度）。 */
@@ -110,7 +115,7 @@ export function truncateAnsi(text, cols) {
   let out = ''
   for (let i = 0; i < text.length; ) {
     if (text[i] === '\x1b') {
-      const match = /^\x1b\[[0-9;]*m/.exec(text.slice(i))
+      const match = /^(?:\x1b\[[0-9;]*m|\x1b_[^\x07]*\x07|\x1b\][^\x07]*\x07)/.exec(text.slice(i))
       if (match !== null) {
         out += match[0]
         i += match[0].length

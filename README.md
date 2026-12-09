@@ -86,6 +86,19 @@ DSH_TUI_INK_RENDER=legacy sh dev/run-tui.sh   # 退回手写终端层（对照/�
 - 光标按 `│ ❯ ` 四格偏移定位，输入超宽时左侧滚出、右侧边框不破；
 - `/style card` / `/style plain` 实时切换，`DSH_TUI_INK_COMPOSER=plain` 设默认。
 
+输入框在 pi-tui 模式下由 `Editor` 驱动（多行、软换行、历史、undo、kill-ring、粘贴标记），
+卡片外框和状态行仍是我们的；`DSH_TUI_INK_RENDER=legacy` 时退回自写输入框（保留选区）。
+
+键位差异（Editor 没有选区 API）：
+
+| 键 | pi 模式 | legacy 模式 |
+|---|---|---|
+| `Enter` | 发送 | 发送 |
+| `Shift+Enter` / `Ctrl+J` | 换行 | 换行 |
+| `Ctrl+A` / `Cmd+A` | **复制整个输入框内容**（无高亮） | 全选（反显） |
+| `Ctrl+C` / `Cmd+C` | 有内容→清空；在跑→取消；否则退出 | 有选区→复制，否则同上 |
+| `Shift+←/→` | 编辑器内移动/扩选（编辑器语义） | 扩选并复制 |
+
 输入框支持多行：
 
 - **粘贴**走 bracketed paste（`CSI 200~`），换行原样进输入框，不会被当成"发送"；
