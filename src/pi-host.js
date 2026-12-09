@@ -37,6 +37,15 @@ export class PiHost {
     this.kind = 'pi'
     this.app = app
     this.terminal = new ProcessTerminal()
+    // TuiAltScreen 的构造器会先注册一个视口监听，把 PgUp/PgDn/滚轮吃掉；
+    // 我们在终端层先截获滚动键，自己处理转录滚动。
+    const rawStart = this.terminal.start.bind(this.terminal)
+    this.terminal.start = (onInput, onResize) => {
+      rawStart((data) => {
+        if (this.app.handleViewportInput(data)) return
+        onInput(data)
+      }, onResize)
+    }
     this.tui = new TuiAltScreen(this.terminal, true)
   }
 

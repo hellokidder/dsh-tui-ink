@@ -775,6 +775,13 @@ export class InkApp {
    * 否则 Ghostty 这类开了事件类型的终端会把一次按键投递两遍 —— 表现为 "aa"）。
    */
   handleGlobalInput(data) {
+    if (process.env.DSH_TUI_INK_DEBUG === '1') {
+      try {
+        appendFileSync('/tmp/dsh-tui-ink-raw.log', `${Date.now()} ${JSON.stringify(data)}\n`)
+      } catch {
+        // 调试日志不影响输入
+      }
+    }
     if (this.modal !== null) {
       this.ensureParser().feedString(data)
       return true
@@ -791,6 +798,12 @@ export class InkApp {
     if (matchesKey(data, 'escape')) {
       // 补全列表打开时让 Editor 自己处理 Esc（只关列表）
       if (this.editor?.isShowingAutocomplete?.() === true) return false
+      // 正在上翻历史时，Esc 先回到底部
+      if (this.scroll > 0) {
+        this.scroll = 0
+        this.requestRender()
+        return true
+      }
       this.handleEscape()
       return true
     }
@@ -1069,6 +1082,62 @@ export class InkApp {
     }
   }
 
+  /**
+   * 识别并处理视口滚动键（PgUp/PgDn、Alt+方向、鼠标滚轮）。
+   * pi-tui 的 alt-screen 在构造时就注册了自己的视口监听，会先吞掉这些键；
+   * 所以在宿主里要在终端层先截获，再决定是否往下传。
+   */
+  handleViewportInput(data) {
+    const wheel = /^\x1b\[<(\d+);\d+;\d+[Mm]$/.exec(data)
+    if (wheel !== null) {
+      const button = Number(wheel[1])
+      if (button === 64) {
+        this.scrollBy(3)
+        return true
+      }
+      if (button === 65) {
+        this.scrollBy(-3)
+        return true
+      }
+      return false
+    }
+    if (matchesKey(data, 'pageup')) {
+      this.scrollBy(this.pageSize())
+      return true
+    }
+    if (matchesKey(data, 'pagedown')) {
+      this.scrollBy(-this.pageSize())
+      return true
+    }
+    if (matchesKey(data, 'alt+up')) {
+      this.scrollBy(1)
+      return true
+    }
+    if (matchesKey(data, 'alt+down')) {
+      this.scrollBy(-1)
+      return true
+    }
+    return false
+  }
+
+  /** 一页 = 当前正文高度 - 1。 */
+  pageSize() {
+    return Math.max(1, (this.lastBodyRows ?? 10) - 1)
+  }
+
+  /** 上下滚动转录（正数=往上看）。 */
+  scrollBy(delta) {
+    this.scroll = Math.max(0, this.scroll + delta)
+    if (process.env.DSH_TUI_INK_DEBUG === '1') {
+      try {
+        appendFileSync('/tmp/dsh-tui-ink-scroll.log', `${Date.now()} delta=${delta} scroll=${this.scroll} body=${this.lastBodyRows}\n`)
+      } catch {
+        // 调试日志不影响滚动
+      }
+    }
+    this.requestRender()
+  }
+
   /** Esc：先收选区/动画，再清空输入。 */
   handleEscape() {
     if (this.selectionRange() !== null) {
@@ -1244,6 +1313,7 @@ export class InkApp {
     const cardHeight = this.modal === null ? inputBlock.rows.length + autoRows.length : modalLines.length
     // 卡片：头 1 + 状态 1 + 上框 1 + 输入 N + 下框 1 + 页脚 1；朴素版少两条框
     const bodyRows = Math.max(1, rows - cardHeight - (card ? 5 : 3))
+    this.lastBodyRows = bodyRows
     const body = this.bodyLines(cols)
     const maxScroll = Math.max(0, body.length - bodyRows)
     this.scroll = Math.min(Math.max(this.scroll, 0), maxScroll)
@@ -1321,7 +1391,9 @@ export class InkApp {
       this.modal === null
         ? this.selectionRange() !== null
           ? 'Ctrl+C 复制 · Shift+←/→ 扩选 · Esc 取消'
-          : 'Enter 发送 · ⇧Enter 换行 · Ctrl+A 全选 · /help'
+          : this.scroll > 0
+            ? `已上翻 ${this.scroll} 行 · PgDn/Esc 回到底部`
+            : 'Enter 发送 · ⇧Enter 换行 · Ctrl+A 全选 · /help'
         : this.modal.type === 'approval'
           ? 'y 允许 · n 拒绝 · Esc 取消'
           : '输入序号回车 · Esc 跳过'
