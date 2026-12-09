@@ -91,7 +91,10 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 | 直接打字 / `Backspace` | 替换或删除选区 |
 | `Esc` | 先取消选区；没有选区时才清空输入 |
 
-注意：`Cmd+A` 由终端自己消费（选中整屏），程序收不到，所以全选用的是 `Ctrl+A`。
+`Ctrl+A` / `Ctrl+C` 在所有终端都可用。启动时还会开启 kitty 键盘协议（`CSI > 1 u`），
+所以支持超键的终端（Kitty / Ghostty / WezTerm 等）里 **`Cmd+A` 全选、`Cmd+C` 复制** 也能用；
+不支持的终端（Terminal.app、默认 iTerm2）照旧由终端自己处理 `Cmd`，应用内键位不受影响。
+退出时会 `CSI < u` 弹回协议状态。
 
 ## 命令
 

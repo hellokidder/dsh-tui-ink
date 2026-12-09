@@ -650,6 +650,13 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
+  /** 选中整个输入框（行首交给 Home）。 */
+  selectAll() {
+    this.selection = { anchor: 0 }
+    this.cursor = this.input.length
+    this.requestRender()
+  }
+
   /** 当前选区（字符下标区间），没有选区时返回 null。 */
   selectionRange() {
     if (this.selection === null) return null
@@ -771,6 +778,12 @@ export class InkApp {
       case 'text':
         this.insertText(key.text)
         return
+      case 'selectAll':
+        this.selectAll()
+        return
+      case 'copy':
+        if (this.selectionRange() !== null) this.copySelection()
+        return
       case 'paste': {
         // 终端用 bracketed paste 包住整段内容：换行原样进输入框，不再触发发送
         const text = key.text.replace(/\r\n?/g, '\n').replace(/\n$/, '')
@@ -890,10 +903,7 @@ export class InkApp {
       return
     }
     if (name === 'a') {
-      // 输入框内全选；行首交给 Home
-      this.selection = { anchor: 0 }
-      this.cursor = this.input.length
-      this.requestRender()
+      this.selectAll()
       return
     } else if (name === 'e') {
       this.cursor = this.input.length

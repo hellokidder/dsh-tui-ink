@@ -36,7 +36,7 @@ export class Terminal {
     }
     this.started = true
     this.wasRaw = this.inp.isRaw ?? false
-    this.out.write(`${ENTER_ALT}${HIDE_CURSOR}\x1b[?2004h\x1b[2J\x1b[H`)
+    this.out.write(`${ENTER_ALT}${HIDE_CURSOR}\x1b[?2004h\x1b[>1u\x1b[2J\x1b[H`)
     this.inp.setRawMode(true)
     this.inp.resume()
     this.inp.on('data', this._onData)
@@ -53,7 +53,7 @@ export class Terminal {
       this.inp.setRawMode(this.wasRaw ?? false)
     } catch {}
     this.inp.pause()
-    this.out.write(`\x1b[?2004l\x1b[0m${SHOW_CURSOR}${LEAVE_ALT}`)
+    this.out.write(`\x1b[<u\x1b[?2004l\x1b[0m${SHOW_CURSOR}${LEAVE_ALT}`)
   }
 
   write(chunk) {
@@ -177,5 +177,28 @@ function csiKey(params, final) {
   }
   // CSI t 是"设备属性报告"（这里的 14t/16t 会回窗口/单元格像素尺寸），不是按键
   if (final === 't') return { type: 'device', params }
+  // CSI u：kitty 键盘协议。参数形如 "97;9" 或 "97;9:3"（code;modifiers[:event]）
+  if (final === 'u') {
+    const [codePart, modPart] = params.split(';')
+    const codepoint = Number.parseInt((codePart ?? '').split(':')[0], 10)
+    const [modField, eventField] = (modPart ?? '1').split(':')
+    const mod = Number.parseInt(modField ?? '1', 10) || 1
+    const event = Number.parseInt(eventField ?? '1', 10)
+    if (event === 3) return { type: 'ignore' } // 松开：忽略
+    const bits = mod - 1
+    const ch = Number.isFinite(codepoint) ? String.fromCodePoint(codepoint) : ''
+    if ((bits & 8) !== 0) {
+      // Super（macOS 的 Cmd）
+      if (ch === 'a' || ch === 'A') return { type: 'selectAll' }
+      if (ch === 'c' || ch === 'C') return { type: 'copy' }
+      return { type: 'ignore' }
+    }
+    if ((bits & 4) !== 0) {
+      return /^[a-z]$/i.test(ch) ? { type: 'ctrl', name: ch.toLowerCase() } : { type: 'ignore' }
+    }
+    if ((bits & 2) !== 0) return { type: 'ignore' } // Alt：暂不占用
+    if (ch !== '') return { type: 'text', text: ch }
+    return { type: 'ignore' }
+  }
   return { type: 'ignore' }
 }
