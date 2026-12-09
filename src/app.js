@@ -333,9 +333,10 @@ export class InkApp {
             const header = record.header
             const when = new Date(header.createdAt ?? 0)
             const project = (header.cwd ?? '').split('/').filter((part) => part !== '').pop() ?? ''
+            const name = typeof record.title === 'string' && record.title !== '' ? truncateText(record.title, 34) : shortId(header.id)
             this.push(
               'info',
-              `${index + 1}) ${shortId(header.id)} · ${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())} · ${project}${record.live ? ' · live' : ''}`,
+              `${index + 1}) ${name} · ${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())} · ${project}${record.live ? ' · live' : ''}`,
             )
           }
           this.push('info', `/resume <序号|id> 恢复；共 ${sessions.length} 个会话`)
@@ -470,9 +471,28 @@ export class InkApp {
         }
       }
     }
-    return records
+    const list = records
       .filter((record) => record.header?.origin !== 'subagent')
       .sort((a, b) => (b.header?.createdAt ?? 0) - (a.header?.createdAt ?? 0))
+    // 批量折出标题（dsh-session-title 的投影），失败就退回短 id
+    if (typeof query?.readTitleSnapshots === 'function' && list.length > 0) {
+      try {
+        const results = await query.readTitleSnapshots(list.map((record) => record.header.id))
+        const titles = new Map()
+        for (const result of results) {
+          if (result?.status !== 'fulfilled') continue
+          const title = result.value?.title?.title
+          if (typeof title === 'string' && title !== '') titles.set(String(result.sessionId), title)
+        }
+        for (const record of list) {
+          const title = titles.get(String(record.header.id))
+          if (title !== undefined) record.title = title
+        }
+      } catch {
+        // 标题服务不可用时不显示标题
+      }
+    }
+    return list
   }
 
   /**
