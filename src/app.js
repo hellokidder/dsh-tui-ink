@@ -647,6 +647,36 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
+  insertText(text) {
+    if (text === '') return
+    this.input = this.input.slice(0, this.cursor) + text + this.input.slice(this.cursor)
+    this.cursor += text.length
+    this.requestRender()
+  }
+
+  /** 光标所在行号（0 起）。 */
+  cursorLine() {
+    return this.input.slice(0, this.cursor).split('\n').length - 1
+  }
+
+  /** 光标所在行的起始偏移。 */
+  cursorLineStart() {
+    return this.input.lastIndexOf('\n', Math.max(0, this.cursor - 1)) + 1
+  }
+
+  /** 上下移动：保持列位置，越界时停在该行末尾。 */
+  moveCursorLine(delta) {
+    const lines = this.input.split('\n')
+    const line = this.cursorLine()
+    const target = Math.max(0, Math.min(lines.length - 1, line + delta))
+    if (target === line) return
+    let offset = 0
+    for (let i = 0; i < target; i++) offset += lines[i].length + 1
+    const column = this.cursor - this.cursorLineStart()
+    this.cursor = offset + Math.min(column, lines[target].length)
+    this.requestRender()
+  }
+
   handleKey(key) {
     if (this.modal !== null) {
       this.handleModalKey(key)
@@ -654,9 +684,16 @@ export class InkApp {
     }
     switch (key.type) {
       case 'text':
-        this.input = this.input.slice(0, this.cursor) + key.text + this.input.slice(this.cursor)
-        this.cursor += key.text.length
-        this.requestRender()
+        this.insertText(key.text)
+        return
+      case 'paste': {
+        // 终端用 bracketed paste 包住整段内容：换行原样进输入框，不再触发发送
+        const text = key.text.replace(/\r\n?/g, '\n').replace(/\n$/, '')
+        this.insertText(text)
+        return
+      }
+      case 'newline':
+        this.insertText('\n')
         return
       case 'enter':
         void this.submit()
@@ -681,18 +718,28 @@ export class InkApp {
         this.requestRender()
         return
       case 'home':
-        this.cursor = 0
+        this.cursor = this.cursorLineStart()
         this.requestRender()
         return
-      case 'end':
-        this.cursor = this.input.length
+      case 'end': {
+        const next = this.input.indexOf('\n', this.cursor)
+        this.cursor = next < 0 ? this.input.length : next
         this.requestRender()
         return
+      }
       case 'up':
+        if (this.input.includes('\n')) {
+          this.moveCursorLine(-1)
+          return
+        }
         this.scroll += 1
         this.requestRender()
         return
       case 'down':
+        if (this.input.includes('\n')) {
+          this.moveCursorLine(1)
+          return
+        }
         this.scroll = Math.max(0, this.scroll - 1)
         this.requestRender()
         return
@@ -857,8 +904,10 @@ export class InkApp {
     const { cols, rows } = this.term.size()
     const modalLines = this.modal === null ? [] : this.modalText()
     const card = this.composerStyle === 'card'
-    const cardHeight = card ? (this.modal === null ? 1 : modalLines.length) : this.modal === null ? 1 : modalLines.length
-    const bodyRows = Math.max(1, rows - (card ? cardHeight + 5 : cardHeight + 3))
+    const inputBlock = this.modal === null ? this.composeInput(cols) : null
+    const cardHeight = this.modal === null ? inputBlock.rows.length : modalLines.length
+    // 卡片：头 1 + 状态 1 + 上框 1 + 输入 N + 下框 1 + 页脚 1；朴素版少两条框
+    const bodyRows = Math.max(1, rows - cardHeight - (card ? 5 : 3))
     const body = this.bodyLines(cols)
     const maxScroll = Math.max(0, body.length - bodyRows)
     this.scroll = Math.min(Math.max(0, this.scroll), maxScroll)
@@ -871,13 +920,13 @@ export class InkApp {
     if (card) {
       lines.push(this.cardBorder(cols, '╭', '╮'))
       if (this.modal === null) {
-        lines.push(this.cardRow(this.inputContent(cols), cols))
+        for (const row of inputBlock.rows) lines.push(this.cardRow(row, cols))
       } else {
         for (const line of modalLines) lines.push(this.cardRow(line, cols))
       }
       lines.push(this.cardBorder(cols, '╰', '╯'))
     } else if (this.modal === null) {
-      lines.push(` ${this.inputContent(cols)}`)
+      for (const row of inputBlock.rows) lines.push(` ${row}`)
     } else {
       lines.push(...modalLines)
     }
@@ -887,14 +936,16 @@ export class InkApp {
     this.lastLines = clipped
     let frame = '\x1b[?2026h'
     for (let i = 0; i < clipped.length; i++) {
-      frame += `\x1b[${i + 1};1H${clipped[i]}\x1b[K`
+      const line = clipped[i]
+      frame += `\x1b[${i + 1};1H${line}`
+      // 写满整行时再发 EL 会吃掉最后一格（光标停在待换行位）
+      if (visibleWidth(line) < cols) frame += '\x1b[K'
     }
     frame += `\x1b[${clipped.length + 1};1H\x1b[J\x1b[?2026l`
     if (this.modal === null) {
-      const row = card ? 4 + bodyRows : 3 + bodyRows
-      const before = this.input.slice(0, this.cursor)
-      // 卡片行首是 "│ ❯ "（4 格），朴素版是 " › "（3 格）
-      const col = (card ? 6 : 4) + textWidth(before)
+      // 卡片行首是 " │ ❯ "（5 格），朴素版是 " ❯ "（3 格）
+      const row = (card ? 4 : 3) + bodyRows + inputBlock.cursorRow
+      const col = (card ? 6 : 4) + inputBlock.cursorCol
       frame += `\x1b[${row};${Math.min(col, cols)}H${SHOW_CURSOR}`
     } else {
       frame += HIDE_CURSOR
@@ -922,11 +973,27 @@ export class InkApp {
     return ` ${dim(hints)}`
   }
 
-  /** 输入行的内容（不含卡片边框/前导空格）。 */
-  inputContent(cols) {
+  /**
+   * 输入区：按换行拆成多行，最多显示 8 行，跟随光标滚动。
+   * @returns rows（每行内容）、光标在可视窗口中的行与列。
+   */
+  composeInput(cols) {
     const avail = Math.max(8, cols - 10)
-    const text = tailText(this.input, avail)
-    return `${cyan('❯')} ${text}`
+    const lines = this.input.split('\n')
+    const maxRows = Math.max(1, Math.min(8, lines.length))
+    const before = this.input.slice(0, this.cursor)
+    const cursorLine = before.split('\n').length - 1
+    const column = before.length - (before.lastIndexOf('\n') + 1)
+    let start = Math.max(0, cursorLine - (maxRows - 1))
+    if (start > lines.length - maxRows) start = Math.max(0, lines.length - maxRows)
+    const rows = []
+    for (let i = 0; i < maxRows; i++) {
+      const index = start + i
+      const raw = lines[index] ?? ''
+      const shown = tailText(raw, avail)
+      rows.push(`${index === 0 ? cyan('❯') : ' '} ${shown}`)
+    }
+    return { rows, cursorRow: Math.min(cursorLine - start, maxRows - 1), cursorCol: Math.min(column, avail) }
   }
 
   /** 卡片上下边框：左侧留一格，和正文的缩进对齐。 */

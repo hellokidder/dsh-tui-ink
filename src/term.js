@@ -36,7 +36,7 @@ export class Terminal {
     }
     this.started = true
     this.wasRaw = this.inp.isRaw ?? false
-    this.out.write(`${ENTER_ALT}${HIDE_CURSOR}\x1b[2J\x1b[H`)
+    this.out.write(`${ENTER_ALT}${HIDE_CURSOR}\x1b[?2004h\x1b[2J\x1b[H`)
     this.inp.setRawMode(true)
     this.inp.resume()
     this.inp.on('data', this._onData)
@@ -53,7 +53,7 @@ export class Terminal {
       this.inp.setRawMode(this.wasRaw ?? false)
     } catch {}
     this.inp.pause()
-    this.out.write(`\x1b[0m${SHOW_CURSOR}${LEAVE_ALT}`)
+    this.out.write(`\x1b[?2004l\x1b[0m${SHOW_CURSOR}${LEAVE_ALT}`)
   }
 
   write(chunk) {
@@ -102,6 +102,11 @@ export class Terminal {
 /** 把缓冲区的开头解析成一个按键；不完整时返回 null。 */
 export function parseKey(buffer) {
   const ch = buffer[0]
+  if (buffer.startsWith('\x1b[200~')) {
+    const end = buffer.indexOf('\x1b[201~', 6)
+    if (end < 0) return null
+    return { length: end + 6, key: { type: 'paste', text: buffer.slice(6, end) } }
+  }
   if (ch === '\x1b') {
     if (buffer.length === 1) return null
     const next = buffer[1]
@@ -123,8 +128,10 @@ export function parseKey(buffer) {
   }
   switch (ch) {
     case '\r':
-    case '\n':
       return { length: 1, key: { type: 'enter' } }
+    case '\n':
+      // Ctrl+J：在输入框里换行（Enter 仍然是发送）
+      return { length: 1, key: { type: 'newline' } }
     case '\t':
       return { length: 1, key: { type: 'tab' } }
     case '\x7f':

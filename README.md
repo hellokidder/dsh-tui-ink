@@ -74,6 +74,13 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 - 光标按 `│ ❯ ` 四格偏移定位，输入超宽时左侧滚出、右侧边框不破；
 - `/style card` / `/style plain` 实时切换，`DSH_TUI_INK_COMPOSER=plain` 设默认。
 
+输入框支持多行：
+
+- **粘贴**走 bracketed paste（`CSI 200~`），换行原样进输入框，不会被当成"发送"；
+- `Ctrl+J` 手动换行，`Enter` 仍然是发送；
+- 输入框最多显示 8 行，跟随光标滚动，卡片自动变高；多行时 `↑`/`↓` 移动光标而不是翻历史；
+- `Home`/`End` 作用于当前行。
+
 ## 命令
 
 `/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/style` `/aspect` `/fill` `/quit`

@@ -246,6 +246,12 @@ services.sessionQuery = {
 }
 
 app.entries = []
+app.input = '第一行：粘贴进来的内容\n第二行\n第三行'
+app.cursor = app.input.length
+show('多行输入：卡片自动变高（粘贴不再自动发送）')
+app.input = ''
+app.cursor = 0
+
 await app.runCommand('/resume')
 show('/resume：列出最近会话')
 
