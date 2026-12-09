@@ -57,6 +57,25 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 真要还原 App 那种抗锯齿圆点，靠字符做不到——需要 Sixel / Kitty 图形协议直接贴像素，
 那是另一条实现路线（目前没做）。
 
+## 会话交接（TUI ↔ App）
+
+DSH 的会话是单写者：`<会话目录>/session.lock` 的内核 flock 由持有进程维持，没有过期。
+所以"切换窗口"需要显式让出/接管，本插件提供的机制：
+
+- `/yield`：释放写句柄（dispose agent），TUI 留在会话里变成**只读观察者**（👁 观测中），
+  其它窗口立刻可以写入；
+- `/resume <id> --observe`：不管当前是谁持有，先以只读方式跟随（读句柄不占锁），
+  输入的消息先**排队**（状态行显示 🕐 排队 N），并写 `handoff.request.json` 请求交接；
+- 交接成功的条件：持有者释放锁（App 里切走该会话、关闭 App，或另一个 TUI 执行 `/yield`/退出），
+  一旦锁空闲，TUI 每 600ms 重试 `agents.resume`，成功后自动接管并把排队消息按顺序发出；
+- `DSH_TUI_INK_IDLE_YIELD=60`：空闲 N 秒自动让出（默认关闭），让 App 随时能写；
+- 退出 TUI 时自动释放（dispose）并清掉交接痕迹。
+
+`role: peer`（可选，挂在桌面 profile 上）是同一插件包在 App 进程里的另一种模式：
+它不碰终端，只盯着活着的会话有没有交接请求，并尝试释放写锁；释放能力取决于
+DSH 是否暴露"按会话释放"的 API（见 `src/peer.js` 注释），拿不到就写 ack `needs-ui`，
+TUI 会提示"在 App 里切走该会话"。
+
 ## 渲染宿主（pi-tui）
 
 默认由 `@earendil-works/pi-tui` 接管终端：alt-screen、raw mode、resize、**差分渲染**

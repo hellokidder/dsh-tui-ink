@@ -7,6 +7,7 @@ import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui'
 import { resolveFd } from './autocomplete.js'
+import { ackPath, readJson, removeFile, requestPath, writeJson } from './handoff.js'
 import { KeyParser, Terminal } from './term.js'
 import { renderMarkdown } from './markdown.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
@@ -35,6 +36,7 @@ const LOCAL_COMMANDS = [
   { name: 'help', description: '显示命令' },
   { name: 'model', description: '当前模型' },
   { name: 'resume', description: '恢复历史会话' },
+  { name: 'yield', description: '让出会话给其它窗口' },
   { name: 'reload', description: '热重载插件' },
   { name: 'orca', description: '播放虎鲸动画' },
   { name: 'style', description: '输入框样式 card/plain' },
@@ -101,6 +103,16 @@ export class InkApp {
     this.fdPath = resolveFd()
     this.skills = []
     this.skillsAt = 0
+    // 会话交接状态
+    this.owner = true
+    this.observing = false
+    this.readHandle = null
+    this.readCursor = 0
+    this.observeTimer = null
+    this.takeoverTimer = null
+    this.pendingQueue = []
+    this.lastActivity = Date.now()
+    this.idleYieldSeconds = Number(process.env.DSH_TUI_INK_IDLE_YIELD ?? '0') || 0
     this.whaleTimer = null
     this.whaleSplash = false
     this.whaleWasActive = false
@@ -132,6 +144,11 @@ export class InkApp {
       this.term.queryMetrics?.()
     }
     this.subscribe()
+    if (this.idleYieldSeconds > 0) {
+      this.idleTimer = setInterval(() => {
+        void this.maybeIdleYield()
+      }, 5000)
+    }
     this.spinnerTimer = setInterval(() => {
       if (this.status === 'running' || this.modal !== null) {
         this.spinnerFrame += 1
@@ -216,6 +233,10 @@ export class InkApp {
     this.spinnerTimer = null
     this.whaleTimer = null
     this.resolveModal('cancelled')
+    this.stopObserving()
+    if (this.takeoverTimer !== null) clearInterval(this.takeoverTimer)
+    this.takeoverTimer = null
+    this.clearHandoff()
     for (const off of this.disposers.splice(0)) {
       try {
         off()
@@ -252,6 +273,16 @@ export class InkApp {
   }
 
   async submit(rawText) {
+    // 只读观测中：消息先排队，等接管成功后按序发出
+    if (this.observing && this.agent === null) {
+      const queued = String(rawText ?? '').trim()
+      if (queued === '') return
+      this.pendingQueue.push(queued)
+      this.push('info', `已排队（${this.pendingQueue.length}）：${queued.slice(0, 40)}`)
+      this.requestTakeover()
+      this.requestRender()
+      return
+    }
     const source = rawText ?? (this.editor !== null ? this.editor.getText() : this.input)
     const text = source.trim()
     if (text === '') return
@@ -309,7 +340,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /resume /reload /orca /style /aspect /fill /quit')
+        this.push('info', '可用命令：/help /model /clear /new /resume /yield /reload /orca /style /aspect /fill /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -321,7 +352,8 @@ export class InkApp {
       case 'resume': {
         const sessions = await this.listSessions()
         const force = /(?:^|\s)--?force(?:\s|$)/.test(argument)
-        const cleaned = argument.replace(/(?:^|\s)--?force(?:\s|$)/g, ' ').trim()
+        const observe = /(?:^|\s)--?observe(?:\s|$)/.test(argument)
+        const cleaned = argument.replace(/(?:^|\s)--?(?:force|observe)(?:\s|$)/g, ' ').trim()
         if (cleaned === '' && !force) {
           if (sessions.length === 0) {
             this.push('info', '没有可恢复的会话')
@@ -357,10 +389,19 @@ export class InkApp {
           if (match !== undefined) target = String(match.header.id)
         }
         try {
-          await this.resumeSession(target, { force })
+          await this.resumeSession(target, { force, observe })
         } catch (error) {
           this.push('error', `恢复失败：${describeError(error)}`)
         }
+        break
+      }
+      case 'yield': {
+        if (this.agent === null) {
+          this.push('info', '当前没有持有会话（已经处于观测模式）')
+          break
+        }
+        const id = this.sessionId
+        await this.yieldSession(`已让出会话 ${shortId(id)}；其它窗口现在可以写入，你输入内容时会自动请求接管`)
         break
       }
       case 'reload': {
@@ -543,16 +584,24 @@ export class InkApp {
               resumeSessionId: id,
               agentOptions: selection ? { ...selection } : undefined,
             })
-          } else if (holders.length > 0) {
-            const who = holders.map((pid) => `${pid}（${this.processCommand(pid)}）`).join('、')
-            this.push(
-              'error',
-              `会话 ${shortId(id)} 正被进程 ${who} 占用；关掉那个窗口，或用 /resume ${shortId(id)} --force 结束它`,
-            )
-            this.requestRender()
-            return
           } else {
-            this.push('error', `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边再恢复`)
+            if (options.observe === true) {
+              // 只读观测 + 排队：对方让出后自动接管
+              await this.startObserving(id)
+              this.requestTakeover()
+              this.push('info', `已进入观测模式（${shortId(id)}）；输入内容会先排队，等对方让出后自动发送`)
+              this.requestRender()
+              return
+            }
+            if (holders.length > 0) {
+              const who = holders.map((pid) => `${pid}（${this.processCommand(pid)}）`).join('、')
+              this.push(
+                'error',
+                `会话 ${shortId(id)} 正被进程 ${who} 占用；关掉那个窗口，或用 /resume ${shortId(id)} --force 结束它，或 /resume ${shortId(id)} --observe 只读排队`,
+              )
+            } else {
+              this.push('error', `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边再恢复，或加 --observe 只读排队`)
+            }
             this.requestRender()
             return
           }
@@ -641,6 +690,7 @@ export class InkApp {
   onEvent(event) {
     // 会话事件的载荷在 event.data 里（SessionEvent = { type, seq, time, data }）
     const data = event.data
+    this.lastActivity = Date.now()
     if (process.env.DSH_TUI_INK_DEBUG === '1') {
       try {
         appendFileSync(DEBUG_LOG, `${new Date().toISOString()} ${event.type} ${JSON.stringify(Object.keys(data ?? {}))}\n`)
@@ -832,6 +882,145 @@ export class InkApp {
       await new Promise((resolve) => setTimeout(resolve, 120))
     }
     return this.lockHolders(id).filter((pid) => pid !== process.pid).length === 0
+  }
+
+  /** 空闲自动让出（DSH_TUI_INK_IDLE_YIELD 秒）。 */
+  async maybeIdleYield() {
+    if (this.idleYieldSeconds <= 0) return
+    if (!this.owner || this.agent === null || this.status === 'running') return
+    if (this.pendingQueue.length > 0) return
+    const text = this.editor !== null ? this.editor.getText() : this.input
+    if (text !== '') return
+    if (Date.now() - this.lastActivity < this.idleYieldSeconds * 1000) return
+    const id = this.sessionId
+    await this.resetAgent()
+    this.owner = false
+    if (id !== null) await this.startObserving(id)
+    this.push('info', `空闲 ${this.idleYieldSeconds}s，已让出会话（其它窗口可写入；你输入时会自动接管）`)
+    this.requestRender()
+  }
+
+  /** 让出当前会话：释放写句柄（锁），然后以只读观察者身份继续留在会话里。 */
+  async yieldSession(reason) {
+    if (this.agent === null) return false
+    const id = this.sessionId
+    await this.resetAgent()
+    this.owner = false
+    if (id !== null) await this.startObserving(id)
+    if (reason !== undefined) this.push('info', reason)
+    this.requestRender()
+    return true
+  }
+
+  /** 以只读方式跟随会话日志（读句柄不占锁）。 */
+  async startObserving(id) {
+    this.stopObserving()
+    this.observing = true
+    this.owner = false
+    this.sessionId = id
+    const persistence = this.ctx.get('sessionPersistence')
+    if (typeof persistence?.open !== 'function') return
+    try {
+      this.readHandle = await persistence.open(id, 'read')
+    } catch {
+      this.readHandle = null
+      return
+    }
+    this.readCursor = 0
+    this.observeTimer = setInterval(() => {
+      void this.pollObserved()
+    }, 700)
+  }
+
+  stopObserving() {
+    if (this.observeTimer !== null) clearInterval(this.observeTimer)
+    this.observeTimer = null
+    const handle = this.readHandle
+    this.readHandle = null
+    void handle?.close?.().catch?.(() => {})
+    this.observing = false
+  }
+
+  /** 增量读取别的进程写进来的事件（只用于观测，不写）。 */
+  async pollObserved() {
+    const handle = this.readHandle
+    if (handle === null) return
+    try {
+      const result = await handle.read(this.readCursor, 200)
+      const events = result?.events ?? []
+      if (events.length === 0) return
+      for (const event of events) {
+        this.replayEvent(event)
+        if (typeof event.seq === 'number') this.readCursor = Math.max(this.readCursor, event.seq + 1)
+      }
+      this.requestRender()
+    } catch {
+      // 读失败就等下一轮
+    }
+  }
+
+  /** 请求接管：写 request 文件 + 轮询 resume，直到拿到写锁。 */
+  requestTakeover() {
+    if (this.takeoverTimer !== null || this.sessionId === null) return
+    const id = this.sessionId
+    const request = requestPath(this.dshHome(), id)
+    writeJson(request, { from: 'ui', pid: process.pid, at: Date.now() })
+    const ack = ackPath(this.dshHome(), id)
+    removeFile(ack)
+    let warned = false
+    this.takeoverTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
+          const handle = await this.ctx.agents.resume({
+            resumeSessionId: id,
+            agentOptions: selection ? { ...selection } : undefined,
+          })
+          clearInterval(this.takeoverTimer)
+          this.takeoverTimer = null
+          removeFile(request)
+          removeFile(ack)
+          this.stopObserving()
+          this.handle = handle
+          this.agent = handle.agent
+          this.session = this.agent.session
+          this.owner = true
+          this.push('info', '已接管会话，开始发送排队消息')
+          this.flushQueue()
+          this.requestRender()
+        } catch (error) {
+          if (/already owned by an active write handle/.test(describeError(error))) {
+            const ackState = readJson(ack)
+            if (warned === false && ackState?.status === 'needs-ui') {
+              warned = true
+              this.push('info', '对方不会自动让出：在 App 里切走该会话（或关闭 App）后会自动接管')
+              this.requestRender()
+            }
+            return
+          }
+          clearInterval(this.takeoverTimer)
+          this.takeoverTimer = null
+          removeFile(request)
+          this.push('error', `接管失败：${describeError(error)}`)
+          this.requestRender()
+        }
+      })()
+    }, 600)
+  }
+
+  /** 接管成功后把排队消息按顺序发出去。 */
+  flushQueue() {
+    const queued = this.pendingQueue.splice(0)
+    for (const text of queued) void this.submit(text)
+  }
+
+  /** 退出/让出时清掉交接痕迹。 */
+  clearHandoff() {
+    if (this.sessionId !== null) {
+      const home = this.dshHome()
+      removeFile(requestPath(home, this.sessionId))
+      removeFile(ackPath(home, this.sessionId))
+    }
   }
 
   /** 刷新可被 `/` 调用的技能（用户可调用；带 3 秒缓存）。 */
@@ -1741,6 +1930,8 @@ export class InkApp {
     const cwd = this.currentCwd()
     const name = cwd.split('/').filter((part) => part !== '').pop() ?? cwd
     const parts = [`≫ ${name}`]
+    if (this.pendingQueue.length > 0) parts.push(`🕐 排队 ${this.pendingQueue.length}`)
+    if (this.observing) parts.push('👁 观测中')
     if (this.git !== null) parts.push(`${this.git.branch}${this.git.dirty ? '*' : ''}`)
     const context = this.contextInfo()
     if (context !== null) {

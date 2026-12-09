@@ -1,5 +1,6 @@
 import { InkApp } from './src/app.js'
 import { PiHost } from './src/pi-host.js'
+import { applyPeer } from './src/peer.js'
 
 /**
  * dsh-tui-ink —— 一个长在 dsh 插件树里的终端 UI。
@@ -15,6 +16,11 @@ export const name = 'dsh-tui-ink'
 export const inject = ['profileContext', 'agents']
 
 export function apply(ctx, config) {
+  // role: peer —— 跑在桌面 App 的 host 里，只参与交接握手，不接管终端
+  if (config?.role === 'peer') {
+    applyPeer(ctx, config)
+    return
+  }
   ctx.effect(() => {
     const app = new InkApp(ctx, config)
     // 默认用 pi-tui 做渲染宿主（alt-screen + 差分刷新）；
