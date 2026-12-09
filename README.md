@@ -96,6 +96,14 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 不支持的终端（Terminal.app、默认 iTerm2）照旧由终端自己处理 `Cmd`，应用内键位不受影响。
 退出时会 `CSI < u` 弹回协议状态。
 
+但**终端自己的快捷键优先于协议**。例如 Ghostty 默认 `super+a=select_all`，`Cmd+A` 在终端层就被吃掉，
+应用永远收不到。要让它进到输入框，需要在 `~/.config/ghostty/config` 里改绑：
+
+```ini
+keybind = cmd+a=text:\x01     # 直接发 Ctrl+A，确定性最高
+# 或者：keybind = cmd+a=unbind # 交给应用转发（需要应用开了 kitty 协议）
+```
+
 ## 命令
 
 `/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/style` `/aspect` `/fill` `/quit`
