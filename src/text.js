@@ -85,6 +85,25 @@ export function visibleWidth(text) {
   return textWidth(String(text).replace(/\x1b\[[0-9;]*m/g, ''))
 }
 
+/** 按单元格截取一段（start 是起始单元格，width 是宽度）。 */
+export function sliceCells(text, start, width) {
+  let cells = 0
+  let taken = 0
+  let out = ''
+  for (const ch of text) {
+    const w = charWidth(ch.codePointAt(0))
+    if (cells + w <= start) {
+      cells += w
+      continue
+    }
+    if (taken + w > width) break
+    out += ch
+    taken += w
+    cells += w
+  }
+  return out
+}
+
 /** 按可见宽度裁剪，保留 ANSI 序列且不切断样式（超出部分丢弃）。 */
 export function truncateAnsi(text, cols) {
   let visible = 0

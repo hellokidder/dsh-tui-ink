@@ -17,6 +17,7 @@ import {
   red,
   tailText,
   textWidth,
+  sliceCells,
   truncateAnsi,
   truncateText,
   visibleWidth,
@@ -984,16 +985,33 @@ export class InkApp {
     const before = this.input.slice(0, this.cursor)
     const cursorLine = before.split('\n').length - 1
     const column = before.length - (before.lastIndexOf('\n') + 1)
+    // 光标列按“单元格”算（中文算 2 格），而不是字符个数
+    const cursorCells = textWidth(lines[cursorLine]?.slice(0, column) ?? '')
     let start = Math.max(0, cursorLine - (maxRows - 1))
     if (start > lines.length - maxRows) start = Math.max(0, lines.length - maxRows)
+
     const rows = []
+    let cursorCol = 0
     for (let i = 0; i < maxRows; i++) {
       const index = start + i
       const raw = lines[index] ?? ''
-      const shown = tailText(raw, avail)
+      const lineCells = textWidth(raw)
+      const cursorHere = index === cursorLine
+      // 水平窗口：普通行显示尾部；光标行让光标保持可见
+      let offset = lineCells > avail ? lineCells - avail : 0
+      if (cursorHere && lineCells > avail) {
+        offset = Math.max(0, Math.min(Math.max(0, cursorCells - Math.floor(avail / 2)), lineCells - avail))
+      }
+      const lead = offset > 0 ? '…' : ''
+      const reserved = (lead === '' ? 0 : 1) + (offset + avail < lineCells ? 1 : 0)
+      let shown = lead + sliceCells(raw, offset, Math.max(1, avail - reserved))
+      if (offset + avail < lineCells) shown += '…'
       rows.push(`${index === 0 ? cyan('❯') : ' '} ${shown}`)
+      if (cursorHere) {
+        cursorCol = Math.max(0, Math.min(avail, (lead === '' ? 0 : 1) + Math.max(0, cursorCells - offset)))
+      }
     }
-    return { rows, cursorRow: Math.min(cursorLine - start, maxRows - 1), cursorCol: Math.min(column, avail) }
+    return { rows, cursorRow: Math.min(cursorLine - start, maxRows - 1), cursorCol }
   }
 
   /** 卡片上下边框：左侧留一格，和正文的缩进对齐。 */
