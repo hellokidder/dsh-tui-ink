@@ -968,11 +968,30 @@ export class InkApp {
   }
 
   /** 打开会话选择器（全屏 modal，两个 Tab + 模糊搜索）。 */
+  closePicker() {
+    if (this.pickerTimer !== undefined && this.pickerTimer !== null) clearInterval(this.pickerTimer)
+    this.pickerTimer = null
+    this.picker = null
+  }
+
   async openPicker() {
     this.picker = { tab: 'workspace', query: '', index: 0, items: [], loading: true, pageSize: 10 }
+    if (this.pickerTimer !== undefined && this.pickerTimer !== null) clearInterval(this.pickerTimer)
+    this.pickerTimer = setInterval(() => {
+      void this.refreshPickerOwners()
+    }, 2500)
     this.requestRender()
     const list = await this.listSessions()
     if (this.picker === null) return
+    this.picker.lockPaths = new Map()
+    try {
+      for (const file of globSync(join(this.dshHome(), 'sessions', '*', '*', 'session.lock'))) {
+        const id = file.split('/').slice(-2)[0]
+        this.picker.lockPaths.set(id, file)
+      }
+    } catch {
+      // 没有会话目录就没有占用信息
+    }
     this.picker.items = list
       .map((record) => ({
         id: String(record.header.id),
@@ -986,6 +1005,65 @@ export class InkApp {
       .sort((a, b) => b.updatedAt - a.updatedAt)
     this.picker.loading = false
     this.requestRender()
+    void this.refreshPickerOwners()
+  }
+
+  /** 探测当前页会话的写锁占用者：本机 / App / 其它 TUI / 空闲。 */
+  async refreshPickerOwners() {
+    const picker = this.picker
+    if (picker === null || picker.loading === true) return
+    const items = this.pickerItems()
+    const start = picker.renderStart ?? 0
+    const visible = picker.renderVisible ?? 10
+    const slice = items.slice(start, start + visible)
+    const paths = slice.map((item) => picker.lockPaths?.get(item.id)).filter((path) => path !== undefined)
+    const owners = new Map()
+    if (paths.length > 0) {
+      try {
+        const output = await new Promise((resolve, reject) => {
+          execFile('lsof', ['-F', 'pfn', '--', ...paths], { encoding: 'utf8' }, (error, stdout) => {
+            if (error && stdout === '') reject(error)
+            else resolve(stdout)
+          })
+        })
+        let pid = null
+        for (const line of String(output).split('\n')) {
+          if (line.startsWith('p')) pid = Number.parseInt(line.slice(1), 10)
+          else if (line.startsWith('n') && pid !== null) {
+            const match = line.match(/(session-[^/]+)\/session\.lock$/)
+            if (match !== null) owners.set(match[1], pid)
+          }
+        }
+      } catch {
+        // lsof 不可用时只显示空闲/运行状态
+      }
+    }
+    const kinds = new Map()
+    for (const pid of new Set(owners.values())) {
+      if (pid === process.pid) continue
+      try {
+        const tty = await new Promise((resolve) => {
+          execFile('ps', ['-o', 'tty=', '-p', String(pid)], { encoding: 'utf8' }, (error, stdout) => resolve(error ? '' : String(stdout).trim()))
+        })
+        kinds.set(pid, tty === '??' || tty === '?' || tty === '' ? 'app' : 'tui')
+      } catch {
+        kinds.set(pid, 'other')
+      }
+    }
+    if (this.picker !== picker) return
+    picker.owners = owners
+    picker.ownerKinds = kinds
+    this.requestRender()
+  }
+
+  /** 占用者标签（本机 / App / TUI / 空闲）。 */
+  pickerOwnerLabel(item) {
+    const picker = this.picker
+    const pid = picker?.owners?.get(item.id)
+    if (pid === undefined) return { text: '空闲', owner: false, pid: undefined }
+    if (pid === process.pid) return { text: '本机', owner: true, pid }
+    const kind = picker?.ownerKinds?.get(pid)
+    return { text: kind === 'app' ? 'App' : 'TUI', owner: true, pid }
   }
 
   /** 选择器当前可见的条目（Tab 过滤 + 模糊搜索）。 */
@@ -1033,7 +1111,7 @@ export class InkApp {
     const lines = []
     // 标题行：左边名字，右边页码
     const pageLabel = dim(`第 ${page + 1}/${pages} 页`)
-    const titleLeft = ` ${bold('会话')} ${dim(`· ${items.length} 个 · 按更新时间`)}`
+    const titleLeft = ` ${bold('会话')} ${dim(`· ${items.length} 个 · 按更新时间 · 状态=占用者`)}`
     lines.push(truncateText(titleLeft + ' '.repeat(Math.max(1, cols - visibleWidth(titleLeft) - visibleWidth(pageLabel) - 1)) + pageLabel, cols))
     // Tab 行
     lines.push(truncateText(`  ${tabs}`, cols))
@@ -1066,7 +1144,15 @@ export class InkApp {
       const number = String(start + i + 1).padStart(2, '0')
       const marker = selected ? cyan('❯') : ' '
       const time = relativeTime(item.updatedAt, now)
-      const status = item.running ? red('运行中') : item.live ? green('本机') : dim('空闲')
+      const owner = this.pickerOwnerLabel(item)
+      const ownerText = owner.text
+      const status = item.running
+        ? red(`${ownerText === '空闲' ? '运行中' : `${ownerText}▶`}`)
+        : owner.owner
+          ? owner.text === '本机'
+            ? green(ownerText)
+            : yellow(ownerText)
+          : dim(ownerText)
       const dir = item.cwd.split('/').filter((part) => part !== '').pop() ?? ''
       if (wide) {
         const metaWidth = 2 + 12 + 2 + 6 + 2 + 11
@@ -1125,7 +1211,7 @@ export class InkApp {
     const index = (picker.renderStart ?? 0) + Math.floor(row / (picker.itemHeight ?? 1))
     if (index < 0 || index >= items.length) return undefined
     const item = items[index]
-    this.picker = null
+    this.closePicker()
     void this.resumeSession(item.id).catch((error) => {
       this.push('error', `恢复失败：${describeError(error)}`)
       this.requestRender()
@@ -1137,7 +1223,7 @@ export class InkApp {
   handlePickerKey(data) {
     const picker = this.picker
     if (matchesKey(data, 'escape')) {
-      this.picker = null
+      this.closePicker()
       this.requestRender()
       return
     }
@@ -1145,6 +1231,7 @@ export class InkApp {
       picker.tab = picker.tab === 'workspace' ? 'all' : 'workspace'
       picker.index = 0
       this.requestRender()
+      void this.refreshPickerOwners()
       return
     }
     if (picker.query === '' && matchesKey(data, 'left')) {
@@ -1188,7 +1275,7 @@ export class InkApp {
     }
     if (matchesKey(data, 'enter')) {
       const item = items[picker.index]
-      this.picker = null
+      this.closePicker()
       if (item !== undefined) {
         void this.resumeSession(item.id).catch((error) => {
           this.push('error', `恢复失败：${describeError(error)}`)
@@ -1200,7 +1287,7 @@ export class InkApp {
     // 数字直选：搜索框为空时，1-9 直接打开对应行
     if (picker.query === '' && /^[1-9]$/.test(data)) {
       const item = items[Number(data) - 1]
-      this.picker = null
+      this.closePicker()
       if (item !== undefined) {
         void this.resumeSession(item.id).catch((error) => {
           this.push('error', `恢复失败：${describeError(error)}`)
