@@ -6,6 +6,7 @@
  * pi-tui 只重写变化的行（CSI 2026 原子刷新），长会话/流式渲染不会整屏闪。
  */
 import { CURSOR_MARKER, Editor, ProcessTerminal, TuiAltScreen } from '@earendil-works/pi-tui'
+import { DshAutocompleteProvider } from './autocomplete.js'
 import { charWidth } from './text.js'
 
 /** 在可见单元格 col 处插入 pi-tui 的光标标记（它负责定位硬件光标）。 */
@@ -48,6 +49,8 @@ export class PiHost {
       { borderColor: (text) => `\x1b[2m${text}\x1b[0m`, selectList: { selectedText: identity, description: identity, scrollInfo: identity, noMatch: identity } },
       { paddingX: 0 },
     )
+    this.editor.setAutocompleteProvider(new DshAutocompleteProvider(app))
+    this.editor.setAutocompleteMaxVisible(5)
     app.attachEditor(this.editor)
     const adapter = {
       focused: true,

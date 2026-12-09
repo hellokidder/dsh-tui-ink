@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { matchesKey } from '@earendil-works/pi-tui'
+import { resolveFd } from './autocomplete.js'
 import { KeyParser, Terminal } from './term.js'
 import { renderMarkdown } from './markdown.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
@@ -28,6 +29,21 @@ import {
 } from './text.js'
 
 const MAX_ENTRIES = 3000
+
+/** 本地命令的补全描述（`/` 菜单里显示）。 */
+const LOCAL_COMMANDS = [
+  { name: 'help', description: '显示命令' },
+  { name: 'model', description: '当前模型' },
+  { name: 'resume', description: '恢复历史会话' },
+  { name: 'reload', description: '热重载插件' },
+  { name: 'orca', description: '播放虎鲸动画' },
+  { name: 'style', description: '输入框样式 card/plain' },
+  { name: 'aspect', description: '校准字符格比例' },
+  { name: 'fill', description: '鲸鱼填充方式' },
+  { name: 'clear', description: '清空转录' },
+  { name: 'new', description: '新建会话' },
+  { name: 'quit', description: '退出' },
+]
 const SELF = fileURLToPath(import.meta.url)
 /** 热重载前记下当前会话，新实例启动时据此恢复（一次性）。 */
 const reloadMarker = () => join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'tui-ink-reload.json')
@@ -82,6 +98,7 @@ export class InkApp {
     this.host = options.host ?? null
     this.inputParser = null
     this.editor = null
+    this.fdPath = resolveFd()
     this.whaleTimer = null
     this.whaleSplash = false
     this.whaleWasActive = false
@@ -662,6 +679,26 @@ export class InkApp {
 
   // ── 键盘 ────────────────────────────────────────────────────────────────
 
+  /** `/` 补全用的命令表：本地命令 + 宿主注册的命令（需要 live agent）。 */
+  autocompleteCommands() {
+    const commands = LOCAL_COMMANDS.map((command) => ({ name: command.name, description: command.description }))
+    const seen = new Set(commands.map((command) => command.name))
+    const registry = this.ctx.get('commands')
+    const agent = this.agent
+    if (agent !== undefined && agent !== null && typeof registry?.list === 'function') {
+      try {
+        for (const descriptor of registry.list(agent)) {
+          if (descriptor?.name === undefined || seen.has(descriptor.name)) continue
+          seen.add(descriptor.name)
+          commands.push({ name: descriptor.name, description: descriptor.description })
+        }
+      } catch {
+        // 宿主命令列表拿不到时只用本地命令
+      }
+    }
+    return commands
+  }
+
   /** pi-tui 宿主创建好 Editor 后接进来：文本编辑交给它，全局键仍归我们。 */
   attachEditor(editor) {
     this.editor = editor
@@ -698,6 +735,12 @@ export class InkApp {
         return
       }
       if (matchesKey(data, 'escape') || data === '\x1b') {
+        // 补全列表打开时 Esc 只关列表，别清空输入
+        if (this.editor.isShowingAutocomplete?.() === true) {
+          this.editor.handleInput(data)
+          this.requestRender()
+          return
+        }
         this.handleEscape()
         return
       }
@@ -709,16 +752,32 @@ export class InkApp {
     this.ensureParser().feedString(data)
   }
 
-  /** Editor 的行（去掉它自带的上下边框，由我们的卡片提供边框），并补上提示符。 */
-  editorRows(cols) {
-    if (this.editor === null) return []
+  /**
+   * 渲染 Editor：拆出正文行和补全列表行（列表由 Editor 画在边框下方，
+   * 我们把它提上去放到卡片上方）。
+   */
+  editorRender(cols) {
+    if (this.editor === null) return { content: [], autocomplete: [] }
     const contentWidth = this.composerStyle === 'card' ? cols - 5 : cols - 1
     // 前两格留给 "❯ " / "  "
     const inner = Math.max(8, contentWidth - 2)
     this.editor.focused = this.modal === null
     const lines = this.editor.render(inner)
-    const content = lines.length >= 3 ? lines.slice(1, -1) : lines
-    return content.map((line, index) => `${index === 0 ? cyan('❯') : ' '} ${line}`)
+    const visible = Math.max(1, this.editor.renderedVisibleLineCount ?? 1)
+    const autoHeight = Math.max(0, this.editor.renderedAutocompleteHeight ?? 0)
+    const content = lines.slice(1, 1 + visible)
+    const autocomplete = autoHeight > 0 ? lines.slice(2 + visible, 2 + visible + autoHeight) : []
+    return {
+      content: content.map((line, index) => `${index === 0 ? cyan('❯') : ' '} ${line}`),
+      autocomplete,
+    }
+  }
+
+  /** 补全列表的一行：和卡片同样左缩进一格，右侧补满。 */
+  autoRow(line, cols) {
+    const width = Math.max(4, cols - 2)
+    const text = truncateAnsi(line, width)
+    return ` ${text}${' '.repeat(Math.max(0, width - visibleWidth(text)))}`
   }
 
   /** 复制整个输入框内容（Editor 没有选区能力，Cmd+A 的过渡方案）。 */
@@ -1121,13 +1180,15 @@ export class InkApp {
   renderFrame(cols, rows) {
     const modalLines = this.modal === null ? [] : this.modalText()
     const card = this.composerStyle === 'card'
+    const editorView = this.modal === null && this.editor !== null ? this.editorRender(cols) : null
     const inputBlock =
       this.modal === null
-        ? this.editor !== null
-          ? { rows: this.editorRows(cols), cursorRow: 0, cursorCol: 0 }
+        ? editorView !== null
+          ? { rows: editorView.content, cursorRow: 0, cursorCol: 0 }
           : this.composeInput(cols)
         : null
-    const cardHeight = this.modal === null ? inputBlock.rows.length : modalLines.length
+    const autoRows = editorView?.autocomplete ?? []
+    const cardHeight = this.modal === null ? inputBlock.rows.length + autoRows.length : modalLines.length
     // 卡片：头 1 + 状态 1 + 上框 1 + 输入 N + 下框 1 + 页脚 1；朴素版少两条框
     const bodyRows = Math.max(1, rows - cardHeight - (card ? 5 : 3))
     const body = this.bodyLines(cols)
@@ -1139,6 +1200,7 @@ export class InkApp {
     this.paintWhale(window, bodyRows, cols)
 
     const lines = [truncateText(this.headerText(), cols), ...window, this.statusLine(cols)]
+    for (const row of autoRows) lines.push(this.autoRow(row, cols))
     if (card) {
       lines.push(this.cardBorder(cols, '╭', '╮'))
       if (this.modal === null) {
