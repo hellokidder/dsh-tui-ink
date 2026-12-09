@@ -57,9 +57,26 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 真要还原 App 那种抗锯齿圆点，靠字符做不到——需要 Sixel / Kitty 图形协议直接贴像素，
 那是另一条实现路线（目前没做）。
 
+## 输入框样式
+
+默认是圆角卡片（`card`），`/style plain` 可以切回单行：
+
+```
+ ≫ dsh-tui-ink · master* · ctx 12.3k/1.0M 1%
+ ╭─────────────────────────────────────────────────────────────╮
+ │ ❯ 输入内容                                                   │
+ ╰─────────────────────────────────────────────────────────────╯
+ Enter 发送 · Ctrl+C 取消/退出 · ↑↓ 翻历史
+```
+
+- 卡片占 3 行（上下边框 + 输入行），正文相应少 2 行；
+- 审批/提问弹窗会**显示在卡片里**（多行时卡片自动变高）；
+- 光标按 `│ ❯ ` 四格偏移定位，输入超宽时左侧滚出、右侧边框不破；
+- `/style card` / `/style plain` 实时切换，`DSH_TUI_INK_COMPOSER=plain` 设默认。
+
 ## 命令
 
-`/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/aspect` `/fill` `/quit`
+`/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/style` `/aspect` `/fill` `/quit`
 
 `/resume` 列出最近会话（序号 / 短 id / 时间 / 项目），`/resume 2` 或 `/resume <id>` 恢复：
 读会话历史重放转录，再 `ctx.agents.resume` 接上 agent，之后可以接着聊。

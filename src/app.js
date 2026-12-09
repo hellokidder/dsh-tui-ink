@@ -17,7 +17,9 @@ import {
   red,
   tailText,
   textWidth,
+  truncateAnsi,
   truncateText,
+  visibleWidth,
   wrapText,
   yellow,
 } from './text.js'
@@ -69,6 +71,8 @@ export class InkApp {
     this.gitTimer = null
     this.contextCache = { at: 0, value: null }
     this.resumeList = undefined
+    // 输入框样式：card（圆角卡片）或 plain（单行）；DSH_TUI_INK_COMPOSER 可覆盖
+    this.composerStyle = process.env.DSH_TUI_INK_COMPOSER === 'plain' ? 'plain' : 'card'
     this.lastLines = []
     this.whale = new WhalePlayer()
     this.whaleTimer = null
@@ -251,7 +255,7 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /resume /reload /orca /aspect /fill /quit')
+        this.push('info', '可用命令：/help /model /clear /new /resume /reload /orca /style /aspect /fill /quit')
         break
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
@@ -309,6 +313,13 @@ export class InkApp {
         } catch (error) {
           this.push('error', `热重载失败：${describeError(error)}`)
         }
+        break
+      }
+      case 'style': {
+        if (argument === 'card' || argument === 'plain') {
+          this.composerStyle = argument
+        }
+        this.push('info', `输入框样式：${this.composerStyle}（/style card 或 /style plain）`)
         break
       }
       case 'fill': {
@@ -845,8 +856,9 @@ export class InkApp {
     if (this.quitting) return
     const { cols, rows } = this.term.size()
     const modalLines = this.modal === null ? [] : this.modalText()
-    const inputLines = this.modal === null ? 1 : modalLines.length
-    const bodyRows = Math.max(1, rows - 3 - inputLines)
+    const card = this.composerStyle === 'card'
+    const cardHeight = card ? (this.modal === null ? 1 : modalLines.length) : this.modal === null ? 1 : modalLines.length
+    const bodyRows = Math.max(1, rows - (card ? cardHeight + 5 : cardHeight + 3))
     const body = this.bodyLines(cols)
     const maxScroll = Math.max(0, body.length - bodyRows)
     this.scroll = Math.min(Math.max(0, this.scroll), maxScroll)
@@ -856,8 +868,16 @@ export class InkApp {
     this.paintWhale(window, bodyRows, cols)
 
     const lines = [truncateText(this.headerText(), cols), ...window, this.statusLine(cols)]
-    if (this.modal === null) {
-      lines.push(this.inputText(cols))
+    if (card) {
+      lines.push(this.cardBorder(cols, '╭', '╮'))
+      if (this.modal === null) {
+        lines.push(this.cardRow(this.inputContent(cols), cols))
+      } else {
+        for (const line of modalLines) lines.push(this.cardRow(line, cols))
+      }
+      lines.push(this.cardBorder(cols, '╰', '╯'))
+    } else if (this.modal === null) {
+      lines.push(` ${this.inputContent(cols)}`)
     } else {
       lines.push(...modalLines)
     }
@@ -871,11 +891,11 @@ export class InkApp {
     }
     frame += `\x1b[${clipped.length + 1};1H\x1b[J\x1b[?2026l`
     if (this.modal === null) {
-      const row = 2 + bodyRows
+      const row = card ? 4 + bodyRows : 3 + bodyRows
       const before = this.input.slice(0, this.cursor)
-      // 行首固定是 " › "（3 格），光标落在下一个字符的位置上
-      const col = 4 + textWidth(before)
-      frame += `\x1b[${row + 1};${Math.min(col, cols)}H${SHOW_CURSOR}`
+      // 卡片行首是 "│ ❯ "（4 格），朴素版是 " › "（3 格）
+      const col = (card ? 6 : 4) + textWidth(before)
+      frame += `\x1b[${row};${Math.min(col, cols)}H${SHOW_CURSOR}`
     } else {
       frame += HIDE_CURSOR
     }
@@ -902,10 +922,26 @@ export class InkApp {
     return ` ${dim(hints)}`
   }
 
-  inputText(cols) {
-    const avail = Math.max(8, cols - 2)
+  /** 输入行的内容（不含卡片边框/前导空格）。 */
+  inputContent(cols) {
+    const avail = Math.max(8, cols - 10)
     const text = tailText(this.input, avail)
-    return ` ${cyan('›')} ${text}`
+    return `${cyan('❯')} ${text}`
+  }
+
+  /** 卡片上下边框：左侧留一格，和正文的缩进对齐。 */
+  cardBorder(cols, left, right) {
+    const width = Math.max(6, cols - 1)
+    return ` ${dim(`${left}${'─'.repeat(width - 2)}${right}`)}`
+  }
+
+  /** 卡片内的一行：左右各留一格内边距，右侧补齐到边框。 */
+  cardRow(content, cols) {
+    const width = Math.max(8, cols - 1)
+    const inner = width - 4
+    const clipped = truncateAnsi(content, inner)
+    const pad = ' '.repeat(Math.max(0, inner - visibleWidth(clipped)))
+    return ` ${dim('│')} ${clipped}${pad} ${dim('│')}`
   }
 
   modalText() {

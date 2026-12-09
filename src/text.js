@@ -80,6 +80,35 @@ export function wrapText(text, cols) {
   return out
 }
 
+/** 可见宽度：忽略 ANSI 转义序列。 */
+export function visibleWidth(text) {
+  return textWidth(String(text).replace(/\x1b\[[0-9;]*m/g, ''))
+}
+
+/** 按可见宽度裁剪，保留 ANSI 序列且不切断样式（超出部分丢弃）。 */
+export function truncateAnsi(text, cols) {
+  let visible = 0
+  let out = ''
+  for (let i = 0; i < text.length; ) {
+    if (text[i] === '\x1b') {
+      const match = /^\x1b\[[0-9;]*m/.exec(text.slice(i))
+      if (match !== null) {
+        out += match[0]
+        i += match[0].length
+        continue
+      }
+    }
+    const cp = text.codePointAt(i)
+    const ch = String.fromCodePoint(cp)
+    const w = charWidth(cp)
+    if (visible + w > cols) break
+    out += ch
+    visible += w
+    i += ch.length
+  }
+  return out
+}
+
 /** 把一行裁到 cols 单元格以内，超出用 … 收尾。 */
 export function truncateText(text, cols) {
   if (textWidth(text) <= cols) return text
