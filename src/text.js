@@ -1,5 +1,5 @@
 const RESET = '\x1b[0m'
-const useColor = process.env.NO_COLOR === undefined && process.stdout.isTTY !== false
+export const useColor = process.env.NO_COLOR === undefined && process.stdout.isTTY !== false
 
 export const paint = (code, text) => (useColor ? `\x1b[${code}m${text}${RESET}` : text)
 export const dim = (text) => paint('2', text)

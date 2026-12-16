@@ -7,9 +7,12 @@ import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui'
 import { resolveFd } from './autocomplete.js'
-import { ackPath, readJson, removeFile, requestPath, writeJson } from './handoff.js'
+import { ackPath, appAckPath, appRequestPath, readJson, removeFile, requestPath, writeJson } from './handoff.js'
 import { KeyParser, Terminal } from './term.js'
 import { renderMarkdown } from './markdown.js'
+import { renderUserMessage } from './user-message.js'
+import { anchorAffixActive, deriveAffixTarget } from './affix-prompt.js'
+import * as th from './theme.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
 import {
   bold,
@@ -58,33 +61,159 @@ function fuzzyMatch(query, text) {
   return false
 }
 
-/** 本地命令的补全描述（`/` 菜单里显示）。 */
+/** 本地命令表：`/` 菜单、/help 面板与补全都从这里取（group/primary/requires 驱动分组与渐进披露）。 */
 const LOCAL_COMMANDS = [
-  { name: 'help', description: '显示命令' },
-  { name: 'model', description: '当前模型' },
-  { name: 'resume', description: '选择会话（全屏 picker）' },
-  { name: 'yield', description: '让出会话给其它窗口' },
-  { name: 'takeover', description: '选择会话并强占（picker）' },
-  { name: 'logs', description: '查看 console 日志（TUI 期间被重定向）' },
-  { name: 'reload', description: '热重载插件' },
-  { name: 'orca', description: '播放虎鲸动画' },
-  { name: 'style', description: '输入框样式 card/plain' },
-  { name: 'aspect', description: '校准字符格比例' },
-  { name: 'fill', description: '鲸鱼填充方式' },
-  { name: 'clear', description: '清空转录' },
-  { name: 'new', description: '新建会话' },
-  { name: 'quit', description: '退出' },
+  { name: 'help', group: '通用', description: '查看命令与快捷键', primary: true },
+  { name: 'new', group: '会话', description: '新建会话', primary: true },
+  { name: 'resume', group: '会话', description: '打开/切换会话（只读观察）', primary: true },
+  { name: 'clear', group: '会话', description: '清空转录', primary: true },
+  { name: 'yield', group: '会话', description: '让出会话所有权', primary: false },
+  { name: 'model', group: '模式', description: '查看当前模型', primary: true },
+  { name: 'mode', group: '模式', description: '切换对话模式（preset）', primary: true, requires: 'agentPresets' },
+  { name: 'theme', group: '视图', description: '切换配色主题', primary: false },
+  { name: 'spinner', group: '视图', description: '运行中 loading 样式', primary: false },
+  { name: 'style', group: '视图', description: '输入框样式 card/plain', primary: false },
+  { name: 'aspect', group: '视图', description: '校准字符格比例', primary: false },
+  { name: 'fill', group: '视图', description: '鲸鱼填充方式', primary: false },
+  { name: 'logs', group: '视图', description: '查看 console 日志', primary: false },
+  { name: 'orca', group: '其它', description: '播放虎鲸动画', primary: false },
+  { name: 'reload', group: '其它', description: '热重载插件', primary: false },
+  { name: 'quit', group: '其它', description: '退出', primary: false },
 ]
 const SELF = fileURLToPath(import.meta.url)
 /** 热重载前记下当前会话，新实例启动时据此恢复（一次性）。 */
 const reloadMarker = () => join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'tui-ink-reload.json')
+/** 主题偏好：/theme 写入，启动时读；DSH_TUI_INK_THEME 环境变量优先。 */
+const themeFile = (home) => join(home, 'tui-ink-theme.json')
+function loadThemePreference(home) {
+  const env = process.env.DSH_TUI_INK_THEME
+  if (typeof env === 'string' && env !== '') {
+    if (th.setTheme(env.trim())) return
+  }
+  try {
+    const data = JSON.parse(readFileSync(themeFile(home), 'utf8'))
+    if (typeof data?.theme === 'string') th.setTheme(data.theme)
+  } catch {
+    // 没有偏好文件就用默认主题
+  }
+}
+function saveThemePreference(home, name) {
+  try {
+    mkdirSync(dirname(themeFile(home)), { recursive: true })
+    writeFileSync(themeFile(home), JSON.stringify({ theme: name }))
+  } catch {
+    // 写不进去就只对当前进程生效
+  }
+}
 // DSH_TUI_INK_DEBUG=1 时把收到的每个事件类型和载荷字段名追加到日志，
 // 用来核对"这个事件到底长什么样"，不用靠猜。
 const DEBUG_LOG = process.env.DSH_TUI_INK_DEBUG_LOG ?? '/tmp/dsh-tui-ink-events.log'
 const SHOW_CURSOR = '\x1b[?25h'
 const HIDE_CURSOR = '\x1b[?25l'
 
-const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+/**
+ * 运行中 spinner 样式（/spinner 切换，写 ~/.dsh/tui-ink-spinner.json，DSH_TUI_INK_SPINNER 环境变量优先）。
+ * 这几组字形在 Meslo 字体里的墨迹中心都约在中文标题的基线上（中心 24.5 左右）；
+ * braille 的 ⠋ 系列偏高，留作选项。
+ */
+const SPINNER_STYLES = {
+  half: { label: '半圆', frames: ['◐', '◓', '◑', '◒'] },
+  pie: { label: '扇形', frames: ['◴', '◷', '◶', '◵'] },
+  square: { label: '方块', frames: ['◰', '◳', '◲', '◱'] },
+  braille: { label: '圆点', frames: ['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'] },
+  sparkle: { label: '闪星', frames: ['·', '✢', '✳', '✶', '✻', '✽'] },
+  line: { label: '斜线', frames: ['|', '/', '-', '\\'] },
+  dots: { label: '点阵', frames: ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] },
+}
+let spinnerStyleName = 'braille'
+let SPINNER = SPINNER_STYLES.braille.frames
+
+/** ── 思考过程（step process）摘要：分类/文案对齐 DSH App 的 message.stepProcess 口径 ── */
+const PROCESS_TOOL_CATEGORY = {
+  read: 'read',
+  read_image: 'readImage',
+  write: 'write',
+  edit: 'edit',
+  bash: 'commands',
+  grep: 'search',
+  glob: 'search',
+  web_search: 'webSearch',
+  web_fetch: 'webFetch',
+}
+const PROCESS_DONE_LABEL = {
+  thinking: '已完成分析',
+  read: '已读取文件',
+  readImage: '已读取图片',
+  write: '已写入文件',
+  search: '已搜索代码',
+  edit: '修改了文件',
+  commands: '执行了命令',
+  code: '运行了代码',
+  webSearch: '已搜索网页',
+  webFetch: '已访问网页',
+  subagents: '已协调子智能体',
+  plan: '更新了计划',
+  questions: '向用户提出了问题',
+  tools: '已调用工具',
+  context: '已注入上下文',
+}
+const PROCESS_LIVE_LABEL = {
+  thinking: '正在分析请求',
+  read: '正在读取文件',
+  readImage: '正在读取图片',
+  write: '正在写入文件',
+  search: '正在搜索代码',
+  edit: '正在编辑文件',
+  commands: '正在运行命令',
+  code: '正在运行代码',
+  webSearch: '正在搜索网页',
+  webFetch: '正在访问网页',
+  subagents: '正在协调子智能体',
+  plan: '正在更新计划',
+  questions: '等待你的操作',
+  tools: '正在调用工具',
+}
+function processCategory(toolName) {
+  return PROCESS_TOOL_CATEGORY[String(toolName ?? '')] ?? 'tools'
+}
+/** 运行中过程区封顶显示的行数（更多内容用 Ctrl+O / 点击展开）。 */
+const PROCESS_PREVIEW_ROWS = 5
+
+/** App formatRunDuration 的中文口径：不足 1 分钟只显示「N秒」，超过则「N分M秒」。 */
+function formatRunDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor(total / 60) % 60
+  const seconds = total % 60
+  if (hours > 0) return `${hours}小时${minutes}分${seconds}秒`
+  if (total >= 60) return `${minutes}分${seconds}秒`
+  return `${seconds}秒`
+}
+const spinnerFile = (home) => join(home, 'tui-ink-spinner.json')
+function setSpinnerStyle(name) {
+  if (!Object.hasOwn(SPINNER_STYLES, name)) return false
+  spinnerStyleName = name
+  SPINNER = SPINNER_STYLES[name].frames
+  return true
+}
+function loadSpinnerPreference(home) {
+  const env = process.env.DSH_TUI_INK_SPINNER
+  if (typeof env === 'string' && env !== '' && setSpinnerStyle(env.trim())) return
+  try {
+    const data = JSON.parse(readFileSync(spinnerFile(home), 'utf8'))
+    if (typeof data?.spinner === 'string') setSpinnerStyle(data.spinner)
+  } catch {
+    // 没有偏好文件就用默认样式
+  }
+}
+function saveSpinnerPreference(home, name) {
+  try {
+    mkdirSync(dirname(spinnerFile(home)), { recursive: true })
+    writeFileSync(spinnerFile(home), JSON.stringify({ spinner: name }))
+  } catch {
+    // 写不进去就只对当前进程生效
+  }
+}
 
 /**
  * 一台最小可用的终端 UI。
@@ -96,20 +225,34 @@ export class InkApp {
   constructor(ctx, config, options = {}) {
     this.ctx = ctx
     this.config = config ?? {}
+    this.lastCols = 100
+    this.lastRows = 30
+    loadThemePreference(this.dshHome())
+    loadSpinnerPreference(this.dshHome())
     this.entries = []
     this.input = ''
     this.cursor = 0
     this.status = 'idle'
     this.statusDetail = ''
     this.modal = null
-    this.scroll = 0
+    // 转录滚动：绝对 scrollTop（0 = 最上面）；followBottom = 贴底跟随新内容
+    this.scrollTop = 0
+    this.followBottom = true
+    this.maxScrollTop = 0
+    // affix-prompt 状态：当前吸顶消息（0 = none，k = userSpans[k-1]）· 上一帧高度 · 接管迟滞
+    this.affix = { active: 0, lastActive: -1, takeoverDrop: 0, height: 0, needsAnchor: true }
+    this.restoring = false
     this.sessionId = null
     this.session = null
     this.handle = null
     this.agent = null
     this.current = null
-    this.usage = { input: 0, output: 0 }
+    this.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
     this.modelLabel = ''
+    this.sessionTitle = ''
+    this.planActive = false
+    this.permissionPreset = ''
+    this.agentPreset = ''
     this.quitting = false
     this.frameTimer = null
     this.spinnerTimer = null
@@ -117,6 +260,16 @@ export class InkApp {
     this.disposers = []
     this.toolOpen = undefined
     this.toolEntries = new Map()
+    // 思考过程（turn process）：每个 turn 的状态（groups / open / closed）、点击命中表
+    this.turnStates = []
+    this.currentTurnState = null
+    this.currentGroup = null
+    this.currentTurn = null
+    this.turnStartedAt = 0
+    this.turnHeaderHits = new Map()
+    // 输入框下方的短状态提示（观测/交接这类状态文字，不放进转录内容区）
+    this.footerNotice = null
+    this.footerNoticeTimer = null
     this.git = null
     this.gitTimer = null
     this.contextCache = { at: 0, value: null }
@@ -138,6 +291,8 @@ export class InkApp {
     this.readCursor = 0
     this.observeTimer = null
     this.takeoverTimer = null
+    this.appRequestTimer = null
+    this.yieldToAppBusy = false
     this.pendingQueue = []
     this.picker = null
     this.lastActivity = Date.now()
@@ -165,6 +320,8 @@ export class InkApp {
   // ── 生命周期 ────────────────────────────────────────────────────────────
 
   async start() {
+    // /reload 写了恢复标记时，先标记 restoring：首次渲染不要闪欢迎卡片，等会话历史重放完直接显示对话
+    this.restoring = existsSync(reloadMarker())
     if (this.host !== null) {
       this.host.start()
     } else {
@@ -173,6 +330,10 @@ export class InkApp {
       this.term.queryMetrics?.()
     }
     this.subscribe()
+    // App 端输入时（handoff.app-request.json）自动让出会话所有权
+    this.appRequestTimer = setInterval(() => {
+      void this.maybeYieldToApp()
+    }, 150)
     if (this.idleYieldSeconds > 0) {
       this.idleTimer = setInterval(() => {
         void this.maybeIdleYield()
@@ -196,33 +357,59 @@ export class InkApp {
       // 读不到就保持"未知"：这只是诊断信息
     }
     // /reload 之前写下的会话标记：恢复它，做到"热重载不丢对话"
+    let restored = false
     try {
       const marker = reloadMarker()
       if (existsSync(marker)) {
         const payload = JSON.parse(readFileSync(marker, 'utf8'))
         unlinkSync(marker)
         if (typeof payload.sessionId === 'string' && payload.sessionId !== '') {
-          await this.resumeSession(payload.sessionId)
+          await this.resumeAfterReload(payload.sessionId, payload.owner === true)
+          restored = true
         }
       }
     } catch (error) {
       this.push('error', `热重载恢复失败：${describeError(error)}`)
+    } finally {
+      this.restoring = false
     }
-    this.push('info', `dsh-tui-ink · build ${build} · /help 看命令 · Ctrl+C 退出`)
-    // 和网页端首页一样：进来自动播一次鲸鱼跃起；/whale 可以重播
+    // build 信息放进欢迎卡片 / /help 面板，不再 push 成 info 条目（不然空会话欢迎页会被顶掉）
+    this.buildLabel = build
+    // 和网页端首页一样：冷启动自动播一次鲸鱼跃起；/reload 恢复会话时不播，保持无缝；/whale 可重播
     this.refreshGit()
-    this.whale.play()
-    this.whaleTimer = setInterval(() => {
-      const active = this.whale.active
-      if (active || this.whaleWasActive) this.requestRender()
-      if (active) this.whaleWasActive = true
-      else if (this.whaleWasActive) {
-        // 最后一帧：把 splash 收掉，再重绘一次，画面回到会话
-        this.whaleWasActive = false
-        this.whaleSplash = false
-      }
-    }, 40)
+    if (!restored) {
+      this.whale.play()
+      this.whaleTimer = setInterval(() => {
+        const active = this.whale.active
+        if (active || this.whaleWasActive) this.requestRender()
+        if (active) this.whaleWasActive = true
+        else if (this.whaleWasActive) {
+          // 最后一帧：把 splash 收掉，再重绘一次，画面回到会话
+          this.whaleWasActive = false
+          this.whaleSplash = false
+        }
+      }, 40)
+    }
     this.requestRender()
+  }
+
+  /** 热重载后的恢复：重组合还在启动其它插件，agent 工厂可能几百毫秒后才注册好。 */
+  async resumeAfterReload(sessionId, wasOwner = false) {
+    const deadline = Date.now() + 15000
+    let lastError
+    while (Date.now() < deadline) {
+      try {
+        await this.watchSession(sessionId)
+        // 重载前是持有者：重新取回写锁（旧实例的 handle 还在 dispose 就由 acquireOwnership 的轮询等待）
+        if (wasOwner) this.acquireOwnership()
+        return
+      } catch (error) {
+        lastError = error
+        if (!/no agent factory registered/.test(describeError(error))) throw error
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+    }
+    throw lastError ?? new Error(`热重载后恢复会话 ${shortId(sessionId)} 超时`)
   }
 
   subscribe() {
@@ -240,6 +427,20 @@ export class InkApp {
       if (!this.isMine(agent)) return
       this.push('error', `运行错误：${describeError(error)}`)
     })
+    on('agent/disposed', ({ agent }) => {
+      if (!this.isMine(agent) || this.agent !== agent) return
+      // 我们的写句柄被别人释放了（例如 App 端输入触发让出）：退回只读观察，别让 UI 卡在“持有”状态。
+      const id = this.sessionId
+      const cursor = typeof this.session?.seq === 'number' ? this.session.seq + 1 : 0
+      this.handle = null
+      this.agent = null
+      this.session = null
+      this.owner = false
+      this.status = 'idle'
+      this.setFooterNotice('会话已被释放，转为只读观察')
+      void this.startObserving(id, cursor).then(() => this.pollObserved())
+      this.requestRender()
+    })
     on('session/event', (session, event) => {
       if (this.sessionId === null || String(session.id) !== String(this.sessionId)) return
       this.onEvent(event)
@@ -256,6 +457,8 @@ export class InkApp {
   /** 幂等收尾：quit 先调一次，effect disposer 再调一次也没事。 */
   async shutdown() {
     clearTimeout(this.frameTimer)
+    if (this.footerNoticeTimer !== null) clearTimeout(this.footerNoticeTimer)
+    this.footerNoticeTimer = null
     clearInterval(this.spinnerTimer)
     clearInterval(this.whaleTimer)
     this.frameTimer = null
@@ -264,6 +467,8 @@ export class InkApp {
     this.resolveModal('cancelled')
     this.stopObserving()
     this.closePicker()
+    if (this.appRequestTimer !== null) clearInterval(this.appRequestTimer)
+    this.appRequestTimer = null
     if (this.takeoverTimer !== null) clearInterval(this.takeoverTimer)
     this.takeoverTimer = null
     this.clearHandoff()
@@ -286,16 +491,48 @@ export class InkApp {
 
   // ── agent 桥 ────────────────────────────────────────────────────────────
 
+  /**
+   * 为 agents.create/resume 准备 agent preset 的挂载 setup（与 Web/App 的 session-controller 一致）：
+   * resolve 出 preset id，然后在这个 agent 的 setup 里 mount 它的插件树。
+   * 没有 agentPresets 服务（旧 profile / host-plane 模式）时返回 undefined。
+   */
+  async composePreset(presetId) {
+    const presets = this.ctx.get('agentPresets')
+    if (typeof presets?.resolve !== 'function' || typeof presets?.mount !== 'function') return undefined
+    try {
+      const resolved = await presets.resolve(presetId === '' || presetId === undefined ? undefined : presetId)
+      const id = resolved?.id
+      if (typeof id !== 'string' || id === '') return undefined
+      return {
+        id,
+        setup: async (agentCtx) => {
+          await presets.mount(agentCtx, id)
+        },
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  /** preset id → 显示名（内置 5 套的中文名；未知 id 原样显示）。 */
+  presetLabelOf(id) {
+    const names = { standard: '标准模式', chat: '聊天模式', minimal: '极简模式', cordis: '创造模式', ptc: 'PTC 模式' }
+    return names[id] ?? id
+  }
+
   async ensureAgent() {
     if (this.agent !== null) return this.agent
     const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
     this.sessionId = `session-${randomUUID()}`
     if (selection) this.modelLabel = `${selection.provider}/${selection.model}`
+    const preset = await this.composePreset(undefined)
     this.handle = await this.ctx.agents.create({
       sessionId: this.sessionId,
-      meta: { cwd: process.cwd() },
+      meta: { cwd: process.cwd(), ...(preset === undefined ? {} : { agentPreset: preset.id }) },
       agentOptions: selection ? { ...selection } : undefined,
+      ...(preset === undefined ? {} : { setup: preset.setup }),
     })
+    if (preset !== undefined) this.agentPreset = preset.id
     this.agent = this.handle.agent
     this.session = this.agent.session
     this.refreshGit()
@@ -303,29 +540,48 @@ export class InkApp {
   }
 
   async submit(rawText) {
-    // 只读观测中：消息先排队，等接管成功后按序发出
-    if (this.observing && this.agent === null) {
-      const queued = String(rawText ?? '').trim()
-      if (queued === '') return
-      this.pendingQueue.push(queued)
-      this.push('info', `已排队（${this.pendingQueue.length}）：${queued.slice(0, 40)}`)
-      this.requestTakeover()
-      this.requestRender()
-      return
-    }
     const source = rawText ?? (this.editor !== null ? this.editor.getText() : this.input)
     const text = source.trim()
     if (text === '') return
-    this.input = ''
-    if (this.editor !== null) this.editor.setText('')
-    this.cursor = 0
-    this.scroll = 0
-    if (text.startsWith('/')) {
-      const name = text.slice(1).split(/\s+/)[0] ?? ''
-      if (this.isLocalCommand(name)) {
+    const localName = text.startsWith('/') ? (text.slice(1).split(/\s+/)[0] ?? '') : ''
+    const clearInput = () => {
+      this.input = ''
+      if (this.editor !== null) this.editor.setText('')
+      this.cursor = 0
+    }
+    // 只读观察（watch）中：本地命令照常执行；普通消息自动获取所有权，拿到后再发出去
+    if (this.observing && this.agent === null) {
+      if (text.startsWith('/') && this.isLocalCommand(localName)) {
+        clearInput()
         await this.runCommand(text)
         return
       }
+      clearInput()
+      this.scrollToBottom()
+      this.editor?.addToHistory?.(text)
+      this.push('user', text)
+      this.pendingQueue.push(text)
+      this.setFooterNotice('只读观察中：正在获取会话所有权，拿到后自动发送…')
+      this.requestRender()
+      this.acquireOwnership()
+      return
+    }
+    clearInput()
+    this.scrollToBottom()
+    if (text.startsWith('/') && this.isLocalCommand(localName)) {
+      await this.runCommand(text)
+      return
+    }
+    this.editor?.addToHistory?.(text)
+    this.push('user', text)
+    this.requestRender()
+    await this.deliver(text)
+  }
+
+  /** 用户消息已画进转录后的发送动作：宿主命令走命令通道，其余作为用户消息发给模型。 */
+  async deliver(text) {
+    if (text.startsWith('/')) {
+      const name = text.slice(1).split(/\s+/)[0] ?? ''
       // 宿主命令（ctx.commands）走命令通道；技能/普通文本则作为用户消息发给模型
       try {
         const agent = await this.ensureAgent()
@@ -344,9 +600,6 @@ export class InkApp {
         return
       }
     }
-    this.editor?.addToHistory?.(text)
-    this.push('user', text)
-    this.requestRender()
     try {
       const agent = await this.ensureAgent()
       this.status = 'running'
@@ -370,14 +623,81 @@ export class InkApp {
     const argument = rest.join(' ')
     switch (name) {
       case 'help':
-        this.push('info', '可用命令：/help /model /clear /new /resume /yield /takeover /logs /reload /orca /style /aspect /fill /quit')
+        for (const line of this.helpLines(Math.max(30, (this.lastCols ?? 100) - 2))) this.push('panel', line)
         break
+      case 'theme': {
+        const names = th.THEME_NAMES
+        if (argument === '') {
+          this.push('info', `当前主题：${th.themeName()}（可选：${names.join(' / ')}）`)
+          this.push('info', '切换：/theme <名字>')
+          break
+        }
+        const next = argument.trim()
+        if (!th.setTheme(next)) {
+          this.push('error', `未知主题：${next}（可选：${names.join(' / ')}）`)
+          break
+        }
+        saveThemePreference(this.dshHome(), next)
+        this.push('info', `主题已切换：${next}`)
+        break
+      }
+      case 'spinner': {
+        const names = Object.keys(SPINNER_STYLES)
+        if (argument === '') {
+          this.push('info', `当前 loading 样式：${spinnerStyleName}（${SPINNER_STYLES[spinnerStyleName].label} ${SPINNER.join('')}）`)
+          this.push('info', `可选：${names.map((name) => `${name}=${SPINNER_STYLES[name].label}`).join(' / ')}`)
+          this.push('info', '切换：/spinner <名字>，例如 /spinner braille')
+          break
+        }
+        const next = argument.trim()
+        if (!setSpinnerStyle(next)) {
+          this.push('error', `未知 loading 样式：${next}（可选：${names.join(' / ')}）`)
+          break
+        }
+        saveSpinnerPreference(this.dshHome(), next)
+        this.push('info', `loading 样式已切换：${next}（${SPINNER_STYLES[next].label}）`)
+        break
+      }
       case 'model':
         this.push('info', `当前模型：${this.modelLabel || '(未选择)'}`)
         break
+      case 'mode':
+      case 'preset': {
+        const presets = this.ctx.get('agentPresets')
+        if (typeof presets?.list !== 'function') {
+          this.push('info', '当前 profile 没有启用 agent preset（对话模式）')
+          break
+        }
+        let modes = []
+        try {
+          modes = await presets.list()
+        } catch (error) {
+          this.push('error', `读取对话模式失败：${describeError(error)}`)
+          break
+        }
+        if (argument === '') {
+          const current = this.agentPreset
+          this.push('info', `对话模式：${modes.map((row) => `${this.presetLabelOf(row.id)}${row.id === current ? ' ←当前' : ''}`).join(' / ') || '（无）'}`)
+          this.push('info', '切换：/mode <id>')
+          break
+        }
+        if (this.agent === null) {
+          this.push('error', '先进入一个会话再切换对话模式')
+          break
+        }
+        try {
+          await presets.select(this.agent, argument)
+          this.agentPreset = argument
+          this.push('info', `对话模式已切换：${this.presetLabelOf(argument)}`)
+        } catch (error) {
+          this.push('error', `切换对话模式失败：${describeError(error)}`)
+        }
+        break
+      }
       case 'clear':
         this.entries = []
-        this.scroll = 0
+        this.resetScroll()
+        this.resetProcessState()
         break
       case 'resume': {
         // 统一走选择器：不再支持 /resume <n|id> 与 --force/--observe
@@ -390,7 +710,7 @@ export class InkApp {
           break
         }
         const id = this.sessionId
-        await this.yieldSession(`已让出会话 ${shortId(id)}；其它窗口现在可以写入，你输入内容时会自动请求接管`)
+        await this.yieldSession(`已让出会话 ${shortId(id)}；其它窗口现在可以写入，你输入内容时会自动取回所有权`)
         break
       }
       case 'logs': {
@@ -404,22 +724,30 @@ export class InkApp {
         }
         break
       }
-      case 'takeover':
-      case 'steal':
-      case 'force': {
-        await this.openPicker('takeover')
-        break
-      }
       case 'reload': {
-        // 宿主 HMR 在监听本目录时，碰一下入口文件的 mtime 就会卸载重载本插件。
-        // 没带 dev/hmr.yml 启动时它只是个无副作用的空操作。
+        // 1) 写恢复标记，新实例起来后会 /resume 回当前会话；
+        // 2) 碰一下入口文件 mtime，让 root 监听（dev/hmr.yml）能感知；
+        // 3) 主动让宿主的 HMR 重新组合 profile：它会把改过的模块逐出并重启受影响的插件
+        //    （包括本插件）。这一步不依赖 hmr.root 配置，/reload 才会真的生效。
         try {
           const marker = reloadMarker()
           mkdirSync(dirname(marker), { recursive: true })
-          writeFileSync(marker, JSON.stringify({ sessionId: this.sessionId }))
+          writeFileSync(
+            marker,
+            JSON.stringify({ sessionId: this.sessionId, owner: this.owner && this.agent !== null }),
+          )
           const now = new Date()
           utimesSync(SELF, now, now)
-          this.push('info', '热重载：已触发，新实例会自动恢复当前会话')
+          const hmr = this.ctx.get('hmr')
+          if (typeof hmr?.runExclusive === 'function' && typeof hmr?.reconcileProfile === 'function') {
+            this.push('info', '热重载：正在重新组合插件，新实例会自动恢复当前会话…')
+            this.requestRender()
+            void hmr.runExclusive(() => hmr.reconcileProfile()).catch((error) => {
+              process.stderr.write(`[dsh-tui-ink] reload failed: ${error?.stack ?? error}\n`)
+            })
+          } else {
+            this.push('info', '热重载：已触发（需要宿主 HMR 监听本目录，例如加 dev/hmr.yml）')
+          }
         } catch (error) {
           this.push('error', `热重载失败：${describeError(error)}`)
         }
@@ -468,7 +796,9 @@ export class InkApp {
       case 'new':
         await this.resetAgent()
         this.entries = []
-        this.push('info', '已开启新会话')
+        this.resetScroll()
+        this.resetProcessState()
+        this.setFooterNotice('已开启新会话')
         break
       case 'quit':
       case 'exit':
@@ -482,15 +812,24 @@ export class InkApp {
   }
 
   async resetAgent() {
-    try {
-      await this.handle?.dispose?.()
-    } catch {}
+    this.stopTakeover()
+    // 队列属于当前这次所有权尝试；切会话 / 新建 / 让出后不能把它带进另一个会话
+    this.pendingQueue = []
+    const handle = this.handle
     this.handle = null
     this.agent = null
     this.session = null
     this.sessionId = null
     this.current = null
+    this.resetProcessState()
+    this.sessionTitle = ''
+    this.planActive = false
+    this.permissionPreset = ''
+    this.agentPreset = ''
     this.status = 'idle'
+    try {
+      await handle?.dispose?.()
+    } catch {}
   }
 
   // ── 事件 → 条目 ─────────────────────────────────────────────────────────
@@ -503,13 +842,30 @@ export class InkApp {
       const rows = data?.record?.rows ?? {}
       const title = rows.title?.val
       const open = rows.turnBoundary?.val?.openTurnStartSeq
+      const plan = rows.plan?.val
+      const permissions = rows.permissions?.val
+      const agentPreset = rows.agentPreset?.val
       return {
         title: typeof title === 'string' && title !== '' ? title : undefined,
         running: open !== undefined && open !== null,
+        planActive: plan?.active === true,
+        permission: typeof permissions?.preset === 'string' ? permissions.preset : '',
+        agentPreset: typeof agentPreset === 'string' ? agentPreset : '',
       }
     } catch {
       return undefined
     }
+  }
+
+  /** 用投影缓存补全顶栏信息（事件里没带标题/模式时用；读不到就保持原样）。 */
+  applyCachedSessionMeta() {
+    if (this.sessionId === null) return
+    const info = this.cachedSessionInfo(this.sessionId)
+    if (info === undefined) return
+    if (this.sessionTitle === '' && info.title !== undefined) this.sessionTitle = info.title
+    if (this.agentPreset === '' && info.agentPreset !== '') this.agentPreset = info.agentPreset
+    if (this.permissionPreset === '' && info.permission !== '') this.permissionPreset = info.permission
+    this.planActive = info.planActive === true
   }
 
   /** 列出可恢复的顶层会话（优先 sessionQuery，退回 sessionPersistence）。 */
@@ -582,15 +938,24 @@ export class InkApp {
   }
 
   /**
-   * 恢复一个已持久化的会话：先读历史事件，再 resume 出 agent，最后重放。
-   * @param id - 会话 id。
+   * 打开/切换会话：一律直接进入只读观察（watch），不抢写锁；
+   * 用户输入消息时再自然获取会话所有权（见 submit / acquireOwnership）。
    */
-  async resumeSession(id, options = {}) {
-    if (this.sessionId === id && this.agent !== null) {
-      this.push('info', '已经是当前会话')
+  async watchSession(id) {
+    if (this.sessionId === id && (this.agent !== null || this.observing)) {
+      this.setFooterNotice('已经是当前会话')
       this.requestRender()
       return
     }
+    await this.resetAgent()
+    this.stopObserving()
+    this.entries = []
+    this.resetScroll()
+    this.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+    this.resetProcessState()
+    this.current = null
+
+    // 一次性读全量历史重放（比 700ms 轮询一页快），之后只跟增量
     let events = []
     let header
     try {
@@ -600,71 +965,18 @@ export class InkApp {
         header = snapshot.session
       }
     } catch {
-      // 读不到历史就只恢复会话本身
-    }
-    // 本进程里已经活着（比如刚被这个 TUI 恢复过）：直接接上，不要重复 resume
-    const live = this.ctx.agents.get(id)
-    let handle
-    if (live === undefined) {
-      const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
-      try {
-        handle = await this.ctx.agents.resume({
-          resumeSessionId: id,
-          agentOptions: selection ? { ...selection } : undefined,
-        })
-      } catch (error) {
-        const message = describeError(error)
-        if (/already owned by an active write handle/.test(message)) {
-          const holders = this.lockHolders(id).filter((pid) => pid !== process.pid)
-          if (options.force === true && holders.length > 0) {
-            this.push('info', `正在结束占用进程 ${holders.join(', ')} 以释放 ${shortId(id)}…`)
-            this.requestRender()
-            const freed = await this.releaseLock(id)
-            if (!freed) {
-              this.push('error', `结束进程后锁仍被占用：${holders.join(', ')}（可以手动 kill 后再 /resume）`)
-              this.requestRender()
-              return
-            }
-            handle = await this.ctx.agents.resume({
-              resumeSessionId: id,
-              agentOptions: selection ? { ...selection } : undefined,
-            })
-          } else {
-            if (holders.length > 0) {
-              const who = holders.map((pid) => `${pid}（${this.processCommand(pid)}）`).join('、')
-              this.push(
-                'error',
-                `会话 ${shortId(id)} 正被进程 ${who} 占用；关掉那个窗口，或用 /takeover 强占`,
-              )
-            } else {
-              this.push('error', `会话 ${shortId(id)} 正被另一个窗口占用（Web 或另一个 TUI）：先关掉那边再恢复，或用 /takeover 强占`)
-            }
-            this.requestRender()
-            return
-          }
-        } else {
-          throw error
-        }
-      }
-    }
-    await this.resetAgent()
-    this.entries = []
-    this.usage = { input: 0, output: 0 }
-    this.toolEntries = new Map()
-    this.current = null
-    this.agent = handle?.agent ?? live
-    this.session = this.agent.session
-    this.sessionId = id
-    this.handle = handle ?? null
-    this.refreshGit()
-    if (events.length === 0) {
-      const local = this.session.snapshotEvents?.()
-      if (Array.isArray(local)) events = local
+      // 读不到历史就空着，后续增量补
     }
     for (const event of events) this.replayEvent(event)
+    let cursor = 0
+    const last = events[events.length - 1]
+    if (last !== undefined && typeof last.seq === 'number') cursor = last.seq + 1
+
+    await this.startObserving(id, cursor)
+    this.applyCachedSessionMeta()
+    this.refreshGit()
     const project = (header?.cwd ?? this.currentCwd()).split('/').filter((part) => part !== '').pop() ?? ''
-    const verb = live === undefined ? '已恢复会话' : '已接上正在运行的会话'
-    this.push('info', `${verb} ${shortId(id)} · ${project} · 历史 ${events.length} 条，继续输入即可`)
+    this.setFooterNotice(`只读观察 ${shortId(id)} · ${project} · 历史 ${events.length} 条；输入消息会自动获取会话所有权`)
     this.requestRender()
   }
 
@@ -673,37 +985,49 @@ export class InkApp {
     const data = event.data
     if (data === undefined) return
     switch (event.type) {
+      case 'turn/start':
+        this.beginTurn(data, event.time)
+        return
+      case 'turn/end':
+        this.endTurn(event.time, data.reason)
+        return
       case 'user/message': {
         if (data.source?.kind !== 'user') return
         const text = extractText(data)
-        if (text !== '') this.push('user', text)
+        if (text !== '') {
+          this.flushGroup()
+          this.push('user', text)
+        }
         return
       }
       case 'assistant/message': {
+        this.noteReasoning(data.turn, event.time, extractReasoning(data.message))
         const text = extractText(data.message)
-        if (text !== '') this.push('assistant', text, { markdown: true })
-        if (data.usage) {
-          this.usage.input += data.usage.inputTokens ?? 0
-          this.usage.output += data.usage.outputTokens ?? 0
+        if (text !== '') {
+          this.flushGroup()
+          this.push('assistant', text, { markdown: true })
         }
+        this.addUsage(data.usage)
         return
       }
-      case 'tool/call': {
-        const label = `${data.name ?? 'tool'} ${formatArguments(data.arguments)}`.trim()
-        this.push('tool', label)
-        this.toolEntries.set(data.callId, this.entries[this.entries.length - 1])
+      case 'session/title':
+        if (typeof data.title === 'string' && data.title !== '') this.sessionTitle = data.title
         return
-      }
-      case 'tool/result': {
-        const callId = data.message?.toolCallId
-        const entry = this.toolEntries.get(callId)
-        if (entry !== undefined) {
-          this.toolEntries.delete(callId)
-          entry.text = `${data.error ? '✗' : '✓'} ${entry.text.replace(/^[✓✗] /, '')}`
-          entry.kind = data.error ? 'error' : 'tool-done'
-        }
+      case 'plan/mode':
+        this.planActive = data.active === true
         return
-      }
+      case 'permission/preset':
+        if (typeof data.preset === 'string') this.permissionPreset = data.preset
+        return
+      case 'agent-preset/selected':
+        if (typeof data.agentPreset === 'string') this.agentPreset = data.agentPreset
+        return
+      case 'tool/call':
+        this.noteToolCall(data.turn, event.time, data)
+        return
+      case 'tool/result':
+        this.noteToolResult(data, event.time)
+        return
       default:
         return
     }
@@ -713,6 +1037,15 @@ export class InkApp {
     if (!this.isMine(agent)) return
     if (frame.type === 'chunk') {
       const chunk = frame.chunk
+      if (chunk?.type === 'reasoning-delta' && chunk.text) {
+        if (this.currentTurn === null) return
+        const group = this.ensureGroup(this.currentTurn, Date.now())
+        const last = group.members[group.members.length - 1]
+        if (last !== undefined && last.type === 'reasoning') last.text += chunk.text
+        else group.members.push({ type: 'reasoning', text: chunk.text })
+        this.requestRender()
+        return
+      }
       if (chunk?.type !== 'text-delta' || !chunk.text) return
       if (this.current === null) {
         this.current = { kind: 'assistant', text: '', streaming: true, markdown: true }
@@ -738,11 +1071,14 @@ export class InkApp {
     if (data === undefined) return
     switch (event.type) {
       case 'turn/start':
+        this.beginTurn(data, event.time)
         this.status = 'running'
         this.requestRender()
         break
       case 'assistant/message': {
+        this.noteReasoning(data.turn, event.time, extractReasoning(data.message))
         const text = extractText(data.message)
+        if (text !== '') this.flushGroup()
         if (this.current !== null) {
           if (this.current.text === '') this.current.text = text
           this.current.streaming = false
@@ -750,32 +1086,39 @@ export class InkApp {
         } else if (text !== '') {
           this.push('assistant', text, { markdown: true })
         }
-        if (data.usage) {
-          this.usage.input += data.usage.inputTokens ?? 0
-          this.usage.output += data.usage.outputTokens ?? 0
-        }
+        this.addUsage(data.usage)
         this.requestRender()
         break
       }
       case 'tool/call':
-        this.push('tool', `${data.name} ${formatArguments(data.arguments)}`)
-        this.toolOpen = this.entries.length - 1
-        break
-      case 'tool/result': {
-        const entry = this.entries[this.toolOpen]
-        if (entry !== undefined && entry.kind === 'tool') {
-          entry.text = `${data.error ? '✗' : '✓'} ${entry.text.replace(/^[✓✗] /, '')}`
-          entry.kind = data.error ? 'error' : 'tool-done'
-          this.toolOpen = undefined
-        }
+        this.noteToolCall(data.turn, event.time, data)
         this.requestRender()
         break
-      }
+      case 'tool/result':
+        this.noteToolResult(data, event.time)
+        this.requestRender()
+        break
       case 'turn/end':
         this.status = 'idle'
         this.current = null
-        this.pushTurnEnd(data.reason)
+        this.endTurn(event.time, data.reason)
         this.refreshGit()
+        this.requestRender()
+        break
+      case 'session/title':
+        if (typeof data.title === 'string' && data.title !== '') this.sessionTitle = data.title
+        this.requestRender()
+        break
+      case 'plan/mode':
+        this.planActive = data.active === true
+        this.requestRender()
+        break
+      case 'permission/preset':
+        if (typeof data.preset === 'string') this.permissionPreset = data.preset
+        this.requestRender()
+        break
+      case 'agent-preset/selected':
+        if (typeof data.agentPreset === 'string') this.agentPreset = data.agentPreset
         this.requestRender()
         break
       default:
@@ -897,29 +1240,12 @@ export class InkApp {
   /** 进程命令行，用来告诉用户要结束的是谁。 */
   processCommand(pid) {
     try {
-      return execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).trim()
+      return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).trim()
     } catch {
       return '(未知进程)'
     }
   }
 
-  /** 结束占用者并等锁释放；返回是否成功释放。 */
-  async releaseLock(id) {
-    const holders = this.lockHolders(id).filter((pid) => pid !== process.pid)
-    for (const pid of holders) {
-      try {
-        process.kill(pid, 'SIGTERM')
-      } catch {
-        // 进程可能已经退出
-      }
-    }
-    const deadline = Date.now() + 4000
-    while (Date.now() < deadline) {
-      if (this.lockHolders(id).filter((pid) => pid !== process.pid).length === 0) return true
-      await new Promise((resolve) => setTimeout(resolve, 120))
-    }
-    return this.lockHolders(id).filter((pid) => pid !== process.pid).length === 0
-  }
 
   /** 空闲自动让出（DSH_TUI_INK_IDLE_YIELD 秒）。 */
   async maybeIdleYield() {
@@ -930,10 +1256,11 @@ export class InkApp {
     if (text !== '') return
     if (Date.now() - this.lastActivity < this.idleYieldSeconds * 1000) return
     const id = this.sessionId
+    const cursor = typeof this.session?.seq === 'number' ? this.session.seq + 1 : 0
     await this.resetAgent()
     this.owner = false
-    if (id !== null) await this.startObserving(id)
-    this.push('info', `空闲 ${this.idleYieldSeconds}s，已让出会话（其它窗口可写入；你输入时会自动接管）`)
+    if (id !== null) await this.startObserving(id, cursor)
+    this.setFooterNotice(`空闲 ${this.idleYieldSeconds}s，已让出会话（其它窗口可写入；你输入时会自动取回所有权）`)
     this.requestRender()
   }
 
@@ -944,8 +1271,8 @@ export class InkApp {
     this.picker = null
   }
 
-  async openPicker(mode = 'resume') {
-    this.picker = { mode, tab: 'workspace', query: '', index: 0, items: [], loading: true, pageSize: 10 }
+  async openPicker() {
+    this.picker = { tab: 'workspace', query: '', index: 0, items: [], loading: true, pageSize: 10 }
     if (this.pickerTimer !== undefined && this.pickerTimer !== null) clearInterval(this.pickerTimer)
     this.pickerTimer = setInterval(() => {
       void this.refreshPickerOwners()
@@ -1055,7 +1382,7 @@ export class InkApp {
     const picker = this.picker
     const items = this.pickerItems()
     const maxIndex = Math.max(0, items.length - 1)
-    picker.index = Math.min(Math.max(0, picker.index), maxIndex)
+    picker.index = Math.min(Math.max(picker.index, 0), maxIndex)
     const now = Date.now()
     const wide = cols >= 72
     const itemHeight = wide ? 1 : 2
@@ -1074,34 +1401,34 @@ export class InkApp {
     const padRight = (text, width) => text + ' '.repeat(Math.max(0, width - visibleWidth(text)))
     const padLeft = (text, width) => ' '.repeat(Math.max(0, width - visibleWidth(text))) + text
     const tabs =
-      (picker.tab === 'workspace' ? bold(cyan(' 本工作区 ')) : dim(' 本工作区 ')) +
-      dim('│') +
-      (picker.tab === 'all' ? bold(cyan(' 全部对话 ')) : dim(' 全部对话 '))
+      (picker.tab === 'workspace' ? th.selected(' 本工作区 ') : th.muted(' 本工作区 ')) +
+      th.faint('│') +
+      (picker.tab === 'all' ? th.selected(' 全部对话 ') : th.muted(' 全部对话 '))
 
     const lines = []
-    // 标题行：左边名字，右边页码
-    const pageLabel = dim(`第 ${page + 1}/${pages} 页`)
-    const modeLabel = picker.mode === 'takeover' ? bold(red('强占')) : bold('会话')
-    const titleLeft = ` ${modeLabel} ${dim(`· ${items.length} 个 · 按更新时间 · 状态=占用者`)}`
-    lines.push(truncateText(titleLeft + ' '.repeat(Math.max(1, cols - visibleWidth(titleLeft) - visibleWidth(pageLabel) - 1)) + pageLabel, cols))
-    // Tab 行
+    const pageLabel = th.faint(`第 ${page + 1}/${pages} 页`)
+    const titleLeft = ` ${th.title('会话')} ${th.faint(`· ${items.length} 个 · 按更新时间`)}`
+    lines.push(
+      truncateText(
+        titleLeft + ' '.repeat(Math.max(1, cols - visibleWidth(titleLeft) - visibleWidth(pageLabel) - 1)) + pageLabel,
+        cols,
+      ),
+    )
     lines.push(truncateText(`  ${tabs}`, cols))
-    // 搜索行
-    const queryText = picker.query === '' ? dim('输入名称筛选') : picker.query
-    lines.push(truncateText(` ${dim('⌕')} ${queryText}${dim('▌')}`, cols))
-    // 分隔线
-    lines.push(dim(` ${'─'.repeat(Math.max(1, cols - 2))}`))
+    const queryText = picker.query === '' ? th.faint('输入名称筛选') : th.title(picker.query)
+    lines.push(truncateText(` ${th.accent('⌕')} ${queryText}${th.accent('▌')}`, cols))
+    lines.push(th.border(` ${'─'.repeat(Math.max(1, cols - 2))}`))
 
     if (picker.loading) {
-      lines.push(dim('  加载中…'))
+      lines.push(`  ${th.muted('加载中…')}`)
       while (lines.length < rows - 1) lines.push('')
-      lines.push(truncateText(` ${dim('Esc 取消')}`, cols))
+      lines.push(truncateText(` ${th.faint('Esc')} ${th.muted('取消')}`, cols))
       return { lines: lines.slice(0, rows), cursor: null }
     }
     if (items.length === 0) {
-      lines.push(dim('  没有匹配的会话'))
+      lines.push(`  ${th.muted('没有匹配的会话')}`)
       while (lines.length < rows - 1) lines.push('')
-      lines.push(truncateText(` ${dim('输入名称筛选 · Esc 取消')}`, cols))
+      lines.push(truncateText(` ${th.faint('输入名称筛选')} ${th.faint('·')} ${th.accent('Esc')} ${th.muted('取消')}`, cols))
       return { lines: lines.slice(0, rows), cursor: null }
     }
 
@@ -1113,46 +1440,59 @@ export class InkApp {
       }
       const selected = start + i === picker.index
       const number = String(start + i + 1).padStart(2, '0')
-      const marker = selected ? cyan('❯') : ' '
       const time = relativeTime(item.updatedAt, now)
       const owner = this.pickerOwnerLabel(item)
       const ownerText = owner.text
-      const status = item.running
-        ? red(`${ownerText === '空闲' ? '运行中' : `${ownerText}▶`}`)
+      const plainStatus = item.running ? (ownerText === '空闲' ? '运行中' : `${ownerText}▶`) : ownerText
+      const styledStatus = item.running
+        ? th.warn(plainStatus)
         : owner.owner
-          ? owner.text === '本机'
-            ? green(ownerText)
-            : yellow(ownerText)
-          : dim(ownerText)
+          ? ownerText === '本机'
+            ? th.accent(plainStatus)
+            : th.warn(plainStatus)
+          : th.faint(plainStatus)
       const dir = item.cwd.split('/').filter((part) => part !== '').pop() ?? ''
       if (wide) {
-        const metaWidth = 2 + 12 + 2 + 6 + 2 + 11
-        const titleWidth = Math.max(8, cols - 5 - metaWidth)
+        const metaWidth = 2 + 12 + 2 + 10 + 2 + 11
+        const titleWidth = Math.max(8, cols - 6 - metaWidth)
         const title = truncateText(item.title, titleWidth)
-        const row =
-          `${marker} ${dim(number)} ` +
-          `${selected ? bold(padRight(title, titleWidth)) : padRight(title, titleWidth)}` +
-          `  ${dim(padRight(truncateText(dir, 12), 12))}` +
-          `  ${padRight(status, 6)}` +
-          `  ${dim(padLeft(time, 11))}`
-        lines.push(truncateText(row, cols))
+        const dirText = truncateText(dir, 12)
+        if (selected) {
+          const plainRow = `❯ ${number} ${padRight(title, titleWidth)}  ${padRight(dirText, 12)}  ${padRight(plainStatus, 10)}  ${padLeft(time, 11)}`
+          lines.push(th.selected(padRight(plainRow, cols - 1)))
+        } else {
+          const row =
+            `  ${th.faint(number)} ${padRight(title, titleWidth)}` +
+            `  ${th.faint(padRight(dirText, 12))}` +
+            `  ${padRight(styledStatus, 10)}` +
+            `  ${th.faint(padLeft(time, 11))}`
+          lines.push(truncateAnsi(row, cols))
+        }
       } else {
         const titleWidth = Math.max(8, cols - 5)
-        lines.push(truncateText(`${marker} ${dim(number)} ${selected ? bold(truncateText(item.title, titleWidth)) : truncateText(item.title, titleWidth)}`, cols))
-        const meta = `${truncateText(dir, 14)} · ${status} · ${time}`
-        lines.push(truncateText(`      ${meta}`, cols))
+        const title = truncateText(item.title, titleWidth)
+        if (selected) {
+          lines.push(th.selected(padRight(`❯ ${number} ${title}`, cols - 1)))
+        } else {
+          lines.push(truncateAnsi(`  ${th.faint(number)} ${title}`, cols))
+        }
+        const meta = `${th.faint(truncateText(dir, 14))} ${th.faint('·')} ${styledStatus} ${th.faint('·')} ${th.faint(time)}`
+        lines.push(truncateAnsi(`      ${meta}`, cols))
       }
     }
     while (lines.length < rows - 1) lines.push('')
-    const hinted =
-      picker.mode === 'takeover'
-        ? wide
-          ? '数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 强占（结束占用进程） · Esc 取消'
-          : '数字直选 · ↑↓ 移动 · Enter 强占 · Esc 取消'
-        : wide
-          ? '数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · ! 强占 · Esc 取消'
-          : '数字直选 · ↑↓ 移动 · Enter 打开 · ! 强占'
-    lines.push(truncateText(` ${dim(hinted)}`, cols))
+    const key = (text) => th.accent(text)
+    const join = (...parts) => parts.join(th.faint(' · '))
+    const hinted = wide
+      ? join(
+          `${key('数字')} 直选`,
+          `${key('↑↓')} 移动`,
+          `${key('⇥/←→')} 切换`,
+          `${key('Enter')} 打开（只读观察）`,
+          `${key('Esc')} 取消`,
+        )
+      : join(`${key('↑↓')} 移动`, `${key('Enter')} 打开`, `${key('Esc')} 取消`)
+    lines.push(truncateAnsi(` ${hinted}`, cols))
     return { lines: lines.slice(0, rows), cursor: null }
   }
 
@@ -1166,7 +1506,13 @@ export class InkApp {
       }
     }
     const picker = this.picker
-    if (picker === null) return undefined
+    if (picker === null) {
+      if ((event.type === 'click' || event.type === 'press') && this.turnHeaderHits.has(event.y)) {
+        this.toggleTurnProcess(this.turnHeaderHits.get(event.y))
+        return { handled: true, render: true }
+      }
+      return undefined
+    }
     if (event.type === 'wheel') {
       const delta = event.wheelDelta ?? 0
       const items = this.pickerItems()
@@ -1190,9 +1536,8 @@ export class InkApp {
     const index = (picker.renderStart ?? 0) + Math.floor(row / (picker.itemHeight ?? 1))
     if (index < 0 || index >= items.length) return undefined
     const item = items[index]
-    const mode = picker.mode
     this.closePicker()
-    void this.openFromPicker(item, mode)
+    void this.openFromPicker(item)
     return { handled: true, render: true }
   }
 
@@ -1252,26 +1597,15 @@ export class InkApp {
     }
     if (matchesKey(data, 'enter')) {
       const item = items[picker.index]
-      const mode = picker.mode
       this.closePicker()
-      if (item !== undefined) void this.openFromPicker(item, mode)
-      return
-    }
-    // ! 强占：搜索框为空时，对高亮行执行 takeover
-    if (picker.query === '' && data === '!') {
-      const item = items[picker.index]
-      if (item !== undefined) {
-        this.closePicker()
-        void this.takeoverSession(item.id)
-      }
+      if (item !== undefined) void this.openFromPicker(item)
       return
     }
     // 数字直选：搜索框为空时，1-9 直接打开对应行
     if (picker.query === '' && /^[1-9]$/.test(data)) {
       const item = items[Number(data) - 1]
-      const mode = picker.mode
       this.closePicker()
-      if (item !== undefined) void this.openFromPicker(item, mode)
+      if (item !== undefined) void this.openFromPicker(item)
       return
     }
     // 其余可见字符进搜索框
@@ -1282,61 +1616,57 @@ export class InkApp {
     }
   }
 
-  /** 从选择器打开一个会话：被别的进程占用时进入只读观测 + 排队。 */
-  async openFromPicker(item, mode = 'resume') {
-    if (mode === 'takeover') {
-      await this.takeoverSession(item.id)
-      return
-    }
-    const picker = this.picker
-    const ownerPid = picker?.owners?.get(item.id)
-    const occupied = ownerPid !== undefined && ownerPid !== process.pid
-    if (occupied) {
-      await this.startObserving(item.id)
-      this.requestTakeover()
-      this.push('info', `会话被另一个窗口占用，已进入观测模式（输入会排队）；对方让出后自动接管，或用 /takeover 强占`)
-      this.requestRender()
-      return
-    }
+  /** 从选择器打开一个会话：一律进入只读观察（watch），输入消息时再获取所有权。 */
+  async openFromPicker(item) {
     try {
-      await this.resumeSession(item.id)
+      await this.watchSession(item.id)
     } catch (error) {
-      // 探测不到占用者时，按 writer-held 兜底转观测
-      if (/already owned by an active write handle/.test(describeError(error))) {
-        await this.startObserving(item.id)
-        this.requestTakeover()
-        this.push('info', '会话被另一个窗口占用，已进入观测模式（输入会排队）')
-        this.requestRender()
-        return
-      }
-      this.push('error', `恢复失败：${describeError(error)}`)
+      this.push('error', `打开会话失败：${describeError(error)}`)
       this.requestRender()
-    }
-  }
-
-  /** 强占会话：结束占用进程（必要时）后恢复。 */
-  async takeoverSession(id) {
-    try {
-      await this.resumeSession(id, { force: true })
-    } catch (error) {
-      this.push('error', `强占失败：${describeError(error)}`)
     }
   }
 
   /** 让出当前会话：释放写句柄（锁），然后以只读观察者身份继续留在会话里。 */
+  /** 让出当前会话：释放写句柄（锁），然后以只读观察者身份继续留在会话里。 */
   async yieldSession(reason) {
     if (this.agent === null) return false
     const id = this.sessionId
+    const cursor = typeof this.session?.seq === 'number' ? this.session.seq + 1 : 0
     await this.resetAgent()
     this.owner = false
-    if (id !== null) await this.startObserving(id)
-    if (reason !== undefined) this.push('info', reason)
+    if (id !== null) await this.startObserving(id, cursor)
+    if (reason !== undefined) this.setFooterNotice(reason)
     this.requestRender()
     return true
   }
 
-  /** 以只读方式跟随会话日志（读句柄不占锁）。 */
-  async startObserving(id) {
+  /**
+   * App 端用户输入触发（handoff.app-request.json）：空闲就温柔让出写锁让 App 接手；
+   * 正在跑回合就先记 ack=waiting，等这一轮结束再让出（和 peer 让出逻辑一致）。
+   */
+  async maybeYieldToApp() {
+    if (this.yieldToAppBusy || !this.owner || this.agent === null || this.sessionId === null) return
+    const id = this.sessionId
+    const home = this.dshHome()
+    const request = readJson(appRequestPath(home, id))
+    if (request === undefined || request?.from !== 'app' || request?.pid === process.pid) return
+    const ack = appAckPath(home, id)
+    if (this.status === 'running') {
+      const current = readJson(ack)
+      if (current?.status !== 'waiting') writeJson(ack, { by: 'tui', status: 'waiting', at: Date.now() })
+      return
+    }
+    this.yieldToAppBusy = true
+    try {
+      writeJson(ack, { by: 'tui', status: 'released', at: Date.now() })
+      await this.yieldSession('App 端有输入，已让出会话所有权（继续只读观察）')
+    } finally {
+      this.yieldToAppBusy = false
+    }
+  }
+
+  /** 以只读方式跟随会话日志（读句柄不占锁）；fromSeq = 从哪个 seq 开始跟增量。 */
+  async startObserving(id, fromSeq = 0) {
     this.stopObserving()
     this.observing = true
     this.owner = false
@@ -1349,10 +1679,10 @@ export class InkApp {
       this.readHandle = null
       return
     }
-    this.readCursor = 0
+    this.readCursor = fromSeq
     this.observeTimer = setInterval(() => {
       void this.pollObserved()
-    }, 700)
+    }, 250)
   }
 
   stopObserving() {
@@ -1382,24 +1712,45 @@ export class InkApp {
     }
   }
 
-  /** 请求接管：写 request 文件 + 轮询 resume，直到拿到写锁。 */
-  requestTakeover() {
+  /** 获取会话所有权：写 request 文件 + 轮询 resume，直到占用者让出写锁。 */
+  acquireOwnership() {
     if (this.takeoverTimer !== null || this.sessionId === null) return
     const id = this.sessionId
-    const request = requestPath(this.dshHome(), id)
+    const home = this.dshHome()
+    const request = requestPath(home, id)
+    const ack = ackPath(home, id)
     writeJson(request, { from: 'ui', pid: process.pid, at: Date.now() })
-    const ack = ackPath(this.dshHome(), id)
     removeFile(ack)
-    let warned = false
-    this.takeoverTimer = setInterval(() => {
+    const startedAt = Date.now()
+    let noticed = ''
+    let timer = null
+    const attempt = () => {
       void (async () => {
+        if (this.sessionId !== id) {
+          if (this.takeoverTimer === timer) {
+            clearInterval(timer)
+            this.takeoverTimer = null
+          }
+          removeFile(request)
+          removeFile(ack)
+          return
+        }
         try {
           const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
+          const preset = await this.composePreset(this.cachedSessionInfo(id)?.agentPreset ?? '')
           const handle = await this.ctx.agents.resume({
             resumeSessionId: id,
             agentOptions: selection ? { ...selection } : undefined,
+            ...(preset === undefined ? {} : { setup: preset.setup }),
           })
-          clearInterval(this.takeoverTimer)
+          if (this.sessionId !== id) {
+            // 轮询期间已经切到别的会话：把刚拿到的写句柄还回去
+            try {
+              await handle?.dispose?.()
+            } catch {}
+            return
+          }
+          clearInterval(timer)
           this.takeoverTimer = null
           removeFile(request)
           removeFile(ack)
@@ -1408,33 +1759,60 @@ export class InkApp {
           this.agent = handle.agent
           this.session = this.agent.session
           this.owner = true
-          this.push('info', '已接管会话，开始发送排队消息')
+          if (preset !== undefined) this.agentPreset = preset.id
+          this.setFooterNotice('已获取会话所有权，开始发送消息', 'accent')
           this.flushQueue()
           this.requestRender()
         } catch (error) {
-          if (/already owned by an active write handle/.test(describeError(error))) {
-            const ackState = readJson(ack)
-            if (warned === false && ackState?.status === 'needs-ui') {
-              warned = true
-              this.push('info', '对方不会自动让出：在 App 里切走该会话（或关闭 App）后会自动接管')
-              this.requestRender()
+          const message = describeError(error)
+          if (!/already owned by an active write handle/.test(message)) {
+            if (this.takeoverTimer === timer) {
+              clearInterval(timer)
+              this.takeoverTimer = null
             }
+            removeFile(request)
+            this.push('error', `获取会话所有权失败：${message}`)
+            this.requestRender()
             return
           }
-          clearInterval(this.takeoverTimer)
-          this.takeoverTimer = null
-          removeFile(request)
-          this.push('error', `接管失败：${describeError(error)}`)
-          this.requestRender()
+          const state = readJson(ack)?.status ?? ''
+          if (state !== noticed) {
+            noticed = state
+            if (state === 'waiting') {
+              this.setFooterNotice('占用者正在收尾当前回合，结束后会让出会话…')
+              this.requestRender()
+            } else if (state === 'needs-ui') {
+              this.setFooterNotice('占用者不能自动让出：在占用窗口里切走该会话，或关掉它之后会自动获取所有权', 'warn')
+              this.requestRender()
+            }
+          } else if (state === '' && noticed !== 'silent' && Date.now() - startedAt > 5000) {
+            noticed = 'silent'
+            this.setFooterNotice('占用者还没响应交接请求：若占用者是 App，需要在 desktop profile 启用 dsh-tui-ink 的 peer 协作（role: peer）；否则等它关闭窗口后会自动获取所有权', 'warn')
+            this.requestRender()
+          }
         }
       })()
-    }, 600)
+    }
+    timer = setInterval(attempt, 150)
+    this.takeoverTimer = timer
+    attempt()
   }
 
-  /** 接管成功后把排队消息按顺序发出去。 */
+  /** 停止获取所有权轮询并清掉这次会话的交接文件。 */
+  stopTakeover(id = this.sessionId) {
+    if (this.takeoverTimer !== null) clearInterval(this.takeoverTimer)
+    this.takeoverTimer = null
+    if (id !== null && id !== undefined) {
+      const home = this.dshHome()
+      removeFile(requestPath(home, id))
+      removeFile(ackPath(home, id))
+    }
+  }
+
+  /** 拿到会话所有权后把排队消息按顺序发出去。 */
   flushQueue() {
     const queued = this.pendingQueue.splice(0)
-    for (const text of queued) void this.submit(text)
+    for (const text of queued) void this.deliver(text)
   }
 
   /** 退出/让出时清掉交接痕迹。 */
@@ -1443,6 +1821,7 @@ export class InkApp {
       const home = this.dshHome()
       removeFile(requestPath(home, this.sessionId))
       removeFile(ackPath(home, this.sessionId))
+      removeFile(appAckPath(home, this.sessionId))
     }
   }
 
@@ -1465,9 +1844,65 @@ export class InkApp {
   }
 
   /** `/` 补全用的命令表：本地命令 + 宿主注册的命令（需要 live agent）+ 用户可调用技能。 */
+  /** 当前可用的本地命令（按 profile 能力过滤，比如没启用 preset 时隐藏 /mode）。 */
+  availableCommands() {
+    return LOCAL_COMMANDS.filter((command) => {
+      if (command.requires === undefined) return true
+      const service = this.ctx.get(command.requires)
+      if (command.requires === 'agentPresets') return typeof service?.list === 'function'
+      return service !== undefined
+    })
+  }
+
+  /** 裸 `/` 菜单里优先展示的常用命令。 */
+  primaryCommands() {
+    return new Set(this.availableCommands().filter((command) => command.primary === true).map((command) => command.name))
+  }
+
+  /** /help 面板：按分组排成对齐的两列（命令 + 说明），按当前宽度折行。 */
+  helpLines(width) {
+    const out = [`${th.title('命令')}${this.buildLabel ? `  ${th.faint(`build ${this.buildLabel}`)}` : ''}`]
+    const groups = new Map()
+    for (const command of this.availableCommands()) {
+      const list = groups.get(command.group) ?? []
+      list.push(command)
+      groups.set(command.group, list)
+    }
+    for (const [group, list] of groups) {
+      const items = list.map((command) => `${th.accent(`/${command.name}`)} ${th.muted(command.description)}`)
+      const indent = `  ${th.faint(group)}  `
+      const contIndent = ' '.repeat(8)
+      const contentWidth = Math.max(12, width - 8) // 减去 "  会话  " 这 8 格缩进
+      const lines = []
+      let current = ''
+      let currentWidth = 0
+      for (const item of items) {
+        const itemWidth = visibleWidth(item)
+        if (current !== '' && currentWidth + 2 + itemWidth > contentWidth) {
+          lines.push(current)
+          current = item
+          currentWidth = itemWidth
+        } else {
+          if (current !== '') {
+            current += '  '
+            currentWidth += 2
+          }
+          current += item
+          currentWidth += itemWidth
+        }
+      }
+      if (current !== '') lines.push(current)
+      lines.forEach((line, index) => out.push(`${index === 0 ? indent : contIndent}${line}`))
+    }
+    out.push(`  ${th.faint('提示')}  ${th.muted('/ 打开命令菜单 · @ 引用文件 · 直接输入发送 · Esc 清空输入')}`)
+    out.push(`  ${th.faint('按键')}  ${th.muted('Ctrl+O 展开/收起思考过程 · PgUp/PgDn 滚动转录 · ↑/↓ 编辑输入')}`)
+    return out
+  }
+
   autocompleteCommands() {
-    const commands = LOCAL_COMMANDS.map((command) => ({ name: command.name, description: command.description }))
+    const commands = this.availableCommands().map((command) => ({ name: command.name, description: command.description }))
     const seen = new Set(commands.map((command) => command.name))
+    // 宿主命令与技能排在本地命令之后
     const registry = this.ctx.get('commands')
     const agent = this.agent
     if (agent !== undefined && agent !== null && typeof registry?.list === 'function') {
@@ -1481,7 +1916,6 @@ export class InkApp {
         // 宿主命令列表拿不到时只用本地命令
       }
     }
-    // 技能放在最后：同名时以命令为准
     for (const skill of this.skills) {
       if (skill.name === undefined || seen.has(skill.name)) continue
       seen.add(skill.name)
@@ -1538,6 +1972,12 @@ export class InkApp {
       return true
     }
     if (isKeyRelease(data)) return true
+    if (matchesKey(data, 'ctrl+o')) {
+      // 展开/收起最近一个 turn 的「思考过程」
+      const state = this.turnStates[this.turnStates.length - 1]
+      if (state !== undefined) this.toggleTurnProcess(state)
+      return true
+    }
     if (matchesKey(data, 'ctrl+c')) {
       this.handleCtrl('c')
       return true
@@ -1550,8 +1990,8 @@ export class InkApp {
       // 补全列表打开时让 Editor 自己处理 Esc（只关列表）
       if (this.editor?.isShowingAutocomplete?.() === true) return false
       // 正在上翻历史时，Esc 先回到底部
-      if (this.scroll > 0) {
-        this.scroll = 0
+      if (this.scrollTop < this.maxScrollTop) {
+        this.scrollToBottom()
         this.requestRender()
         return true
       }
@@ -1585,16 +2025,28 @@ export class InkApp {
     const content = lines.slice(1, 1 + visible)
     const autocomplete = autoHeight > 0 ? lines.slice(2 + visible, 2 + visible + autoHeight) : []
     return {
-      content: content.map((line, index) => `${index === 0 ? cyan('❯') : ' '} ${line}`),
+      content: content.map((line, index) => `${index === 0 ? th.accent('❯') : ' '} ${line}`),
       autocomplete,
     }
   }
 
-  /** 补全列表的一行：和卡片同样左缩进一格，右侧补满。 */
-  autoRow(line, cols) {
-    const width = Math.max(4, cols - 2)
-    const text = truncateAnsi(line, width)
-    return ` ${text}${' '.repeat(Math.max(0, width - visibleWidth(text)))}`
+  /** `/` / `@` 补全菜单的浮层：像 modal 一样带边框，宽度与输入卡片一致。 */
+  autoModalRows(lines, cols) {
+    const width = Math.max(8, cols - 1)
+    const inner = width - 4
+    const padTo = (text) => {
+      const clipped = truncateAnsi(text, inner)
+      return `${clipped}${' '.repeat(Math.max(0, inner - visibleWidth(clipped)))}`
+    }
+    const raw = this.editor !== null ? this.editor.getText() : this.input
+    const trimmed = raw.trimStart()
+    const label = trimmed.startsWith('/') ? '命令' : trimmed.includes('@') ? '文件' : '补全'
+    const labelWidth = visibleWidth(label)
+    const top = ` ${th.border('╭─')} ${th.accentBold(label)} ${th.border(`${'─'.repeat(Math.max(0, cols - 6 - labelWidth))}╮`)}`
+    const out = [top]
+    for (const line of lines) out.push(` ${th.border('│')} ${padTo(line)} ${th.border('│')}`)
+    out.push(` ${th.border(`╰${'─'.repeat(Math.max(0, cols - 3))}╯`)}`)
+    return out
   }
 
   /** 复制整个输入框内容（Editor 没有选区能力，Cmd+A 的过渡方案）。 */
@@ -1802,8 +2254,7 @@ export class InkApp {
           this.moveCursorLine(-1)
           return
         }
-        this.scroll += 1
-        this.requestRender()
+        this.scrollBy(1)
         return
       case 'down':
         this.clearSelection()
@@ -1811,16 +2262,13 @@ export class InkApp {
           this.moveCursorLine(1)
           return
         }
-        this.scroll = Math.max(0, this.scroll - 1)
-        this.requestRender()
+        this.scrollBy(-1)
         return
       case 'pageup':
-        this.scroll += 10
-        this.requestRender()
+        this.scrollBy(10)
         return
       case 'pagedown':
-        this.scroll = Math.max(0, this.scroll - 10)
-        this.requestRender()
+        this.scrollBy(-10)
         return
       case 'escape':
         this.handleEscape()
@@ -1888,12 +2336,32 @@ export class InkApp {
     return Math.max(1, (this.lastBodyRows ?? 10) - 1)
   }
 
+  /** 滚到底部并继续跟随新内容。 */
+  scrollToBottom() {
+    this.followBottom = true
+    this.scrollTop = this.maxScrollTop
+  }
+
+  /** 清空滚动/吸顶状态（切换会话、/clear 时）。 */
+  resetScroll() {
+    this.scrollTop = 0
+    this.followBottom = true
+    this.maxScrollTop = 0
+    this.affix = { active: 0, lastActive: -1, takeoverDrop: 0, height: 0, needsAnchor: true }
+  }
+
   /** 上下滚动转录（正数=往上看）。 */
   scrollBy(delta) {
-    this.scroll = Math.max(0, this.scroll + delta)
+    if (delta > 0) {
+      this.followBottom = false
+      this.scrollTop = Math.max(0, this.scrollTop - delta)
+    } else if (delta < 0) {
+      this.scrollTop = Math.min(this.maxScrollTop, this.scrollTop - delta)
+      if (this.scrollTop >= this.maxScrollTop) this.followBottom = true
+    }
     if (process.env.DSH_TUI_INK_DEBUG === '1') {
       try {
-        appendFileSync('/tmp/dsh-tui-ink-scroll.log', `${Date.now()} delta=${delta} scroll=${this.scroll} body=${this.lastBodyRows}\n`)
+        appendFileSync('/tmp/dsh-tui-ink-scroll.log', `${Date.now()} delta=${delta} scrollTop=${this.scrollTop} max=${this.maxScrollTop} body=${this.lastBodyRows}\n`)
       } catch {
         // 调试日志不影响滚动
       }
@@ -2063,6 +2531,8 @@ export class InkApp {
    * @returns lines（每行文本）与光标位置（0 起，modal 打开时为 null）。
    */
   renderFrame(cols, rows) {
+    this.lastCols = cols
+    this.lastRows = rows
     if (this.picker !== null) return this.renderPicker(cols, rows)
     const modalLines = this.modal === null ? [] : this.modalText()
     const card = this.composerStyle === 'card'
@@ -2074,20 +2544,92 @@ export class InkApp {
           : this.composeInput(cols)
         : null
     const autoRows = editorView?.autocomplete ?? []
-    const cardHeight = this.modal === null ? inputBlock.rows.length + autoRows.length : modalLines.length
-    // 卡片：头 1 + 状态 1 + 上框 1 + 输入 N + 下框 1 + 页脚 1；朴素版少两条框
-    const bodyRows = Math.max(1, rows - cardHeight - (card ? 5 : 3))
+    const cardHeight = this.modal === null ? inputBlock.rows.length : modalLines.length
+    // 卡片：头 1 + 状态 1 + 间距 1 + 上框 1 + 输入 N + 下框 1 + 页脚 1；朴素版少两条框
+    const bodyRows = Math.max(1, rows - cardHeight - (card ? 6 : 4))
     this.lastBodyRows = bodyRows
-    const body = this.bodyLines(cols)
-    const maxScroll = Math.max(0, body.length - bodyRows)
-    this.scroll = Math.min(Math.max(this.scroll, 0), maxScroll)
-    const end = body.length - this.scroll
-    const window = body.slice(Math.max(0, end - bodyRows), end)
-    while (window.length < bodyRows) window.unshift('')
+    const layout = this.bodyLayout(cols)
+    const body = layout.lines
+    const affix = this.affix
+
+    // ── affix-prompt：当前用户消息「剥落式吸顶」（对照 pi-affix-prompt 的状态机） ──
+    // scrollTop 是绝对值（0 = body 最上面）；followBottom 时随新内容贴底。
+    let viewportHeight = Math.max(0, bodyRows - affix.height)
+    let maxScrollTop = Math.max(0, body.length - viewportHeight)
+    this.maxScrollTop = maxScrollTop
+    if (this.followBottom) this.scrollTop = maxScrollTop
+    this.scrollTop = Math.min(Math.max(this.scrollTop, 0), maxScrollTop)
+
+    // 冷启动/切会话/重载后的首次派生：直接锚定到「最后一条 start <= scrollTop 的用户消息」，
+    // 否则状态机会每帧只前进一条，旧历史用户消息会在顶部吸顶条里逐条闪过去。
+    // 注意：恢复/加载期间的帧里还没有用户消息（spans 为空）时不能把这次锚定机会耗掉，
+    // 否则等历史重放完就用不上了，之后每按一次键/每帧都会让 active 往前挪一条（顶部吸顶轮换）。
+    if (affix.needsAnchor) {
+      if (layout.userSpans.length > 0) {
+        affix.active = anchorAffixActive(this.scrollTop, layout.userSpans)
+        affix.lastActive = affix.active
+        affix.needsAnchor = false
+      } else if (affix.lastActive !== 0) {
+        affix.active = 0
+        affix.lastActive = 0
+      }
+    }
+    const target = deriveAffixTarget(
+      this.scrollTop,
+      viewportHeight,
+      affix.height,
+      layout.userSpans,
+      affix.active,
+      affix.takeoverDrop,
+      0,
+    )
+    const switched = target.active !== affix.lastActive
+    affix.active = target.active
+    if (switched) {
+      // 切换帧 pin 高度跳变：同帧 scroll 补偿，内容位置连续
+      const delta = target.height - affix.height
+      if (delta !== 0) this.scrollTop += delta
+      if (target.active > affix.lastActive && target.active >= 2) affix.takeoverDrop = affix.height
+      affix.lastActive = target.active
+    }
+    const pinHeight = Math.max(0, Math.min(target.height, bodyRows))
+    affix.height = pinHeight
+    viewportHeight = Math.max(0, bodyRows - pinHeight)
+    maxScrollTop = Math.max(0, body.length - viewportHeight)
+    this.maxScrollTop = maxScrollTop
+    if (this.followBottom) this.scrollTop = maxScrollTop
+    this.scrollTop = Math.min(Math.max(this.scrollTop, 0), maxScrollTop)
+
+    const span = target.active >= 1 ? layout.userSpans[target.active - 1] : undefined
+    const pin =
+      span === undefined || pinHeight === 0
+        ? []
+        : body.slice(span.start, Math.min(span.end, span.start + pinHeight))
+    let window
+    if (this.entries.length === 0 && !this.whale.active && !this.restoring) {
+      // 空会话：显示欢迎卡片（鲸鱼动画播放期间让位给 splash；/reload 恢复中不显示）
+      window = this.welcomeWindow(cols, bodyRows)
+    } else {
+      window = [...pin, ...body.slice(this.scrollTop, this.scrollTop + Math.max(0, bodyRows - pin.length))]
+      if (pin.length === 0) while (window.length < bodyRows) window.unshift('')
+      while (window.length < bodyRows) window.push('')
+    }
     this.paintWhale(window, bodyRows, cols)
 
-    const lines = [truncateText(this.headerText(), cols), ...window, this.statusLine(cols)]
-    for (const row of autoRows) lines.push(this.autoRow(row, cols))
+    // 点击命中：把 body 本地行号映射到屏幕行（标题行下面 = body 第 0 行）
+    this.turnHeaderHits = new Map()
+    if (!(this.entries.length === 0 && !this.whale.active && !this.restoring)) {
+      const slice = body.slice(this.scrollTop, this.scrollTop + Math.max(0, bodyRows - pin.length))
+      const padTop = pin.length === 0 ? Math.max(0, bodyRows - slice.length) : 0
+      const base = 1 + pin.length + padTop
+      for (const hit of layout.turnHits ?? []) {
+        const pos = hit.index - this.scrollTop
+        if (pos >= 0 && pos < slice.length) this.turnHeaderHits.set(base + pos, hit.state)
+      }
+    }
+
+    // 正文区与下面「分支 · 模型 · 目录」状态行之间空一行，别贴太紧
+    const lines = [this.headerText(cols), ...window, '', this.statusLine(cols)]
     if (card) {
       lines.push(this.cardBorder(cols, '╭', '╮'))
       if (this.modal === null) {
@@ -2103,12 +2645,23 @@ export class InkApp {
     }
     lines.push(truncateText(this.footerText(cols), cols))
 
+    // `/` 或 `@` 的补全菜单像 modal 一样浮在输入框上方：覆盖正文区底部若干行，不改变正文布局（不会晃）
+    const autoHeight = this.modal === null ? Math.min(autoRows.length, Math.max(0, bodyRows - 2)) : 0
+    if (autoHeight > 0) {
+      const menu = this.autoModalRows(autoRows.slice(0, autoHeight), cols)
+      const start = bodyRows + 1 - menu.length
+      for (let i = 0; i < menu.length; i++) {
+        const at = start + i
+        if (at >= 0 && at < lines.length) lines[at] = menu[i]
+      }
+    }
+
     const clipped = lines.slice(0, rows)
     // 行首 " │ ❯ " 是 5 格 / " ❯ " 是 3 格；行索引 = 上方固定行 + 输入框内行号
     const cursor =
       this.modal === null && this.editor === null
         ? {
-            row: (card ? 3 : 2) + bodyRows + inputBlock.cursorRow,
+            row: (card ? 4 : 3) + bodyRows + inputBlock.cursorRow,
             col: (card ? 5 : 3) + inputBlock.cursorCol,
           }
         : null
@@ -2140,28 +2693,115 @@ export class InkApp {
     this.term.write(frame)
   }
 
-  headerText() {
-    const detail = this.statusDetail === '' ? '工作中' : this.statusDetail
-    const status =
-      this.status === 'running'
-        ? yellow(`${SPINNER[this.spinnerFrame % SPINNER.length]} ${detail}`)
-        : dim('就绪')
-    const label = this.modelLabel === '' ? dim('未选模型') : this.modelLabel
-    return ` ${cyan('dsh-tui-ink')} ${dim('·')} ${label} ${dim('·')} ${status}`
+  /** 顶栏：对话名称 · 对话模式（agent preset）· 权限模式 ·（仅运行时）转圈动画。 */
+  headerText(cols = 120) {
+    const title =
+      this.sessionTitle !== ''
+        ? this.sessionTitle
+        : this.sessionId !== null
+          ? `会话 ${shortId(this.sessionId)}`
+          : '新对话'
+    const permTone =
+      this.permissionPreset === 'danger-full-access'
+        ? 'warn'
+        : this.permissionPreset === 'workspace-write'
+          ? 'accent'
+          : 'muted'
+    const parts = [th.chip(this.presetLabel(), 'accent'), th.chip(this.permissionLabel(), permTone)]
+    if (this.planActive) parts.push(th.chip('计划模式', 'warn'))
+    const suffix = ` ${th.faint('·')} ${parts.join(' ')}`
+    const spin = this.status === 'running' ? ` ${th.warn(SPINNER[this.spinnerFrame % SPINNER.length])}` : ''
+    const room = Math.max(8, cols - visibleWidth(suffix) - visibleWidth(spin) - 3)
+    return ` ${th.title(truncateText(title, room))}${suffix}${spin}`
+  }
+
+  /** agent preset 的显示名（标准模式 / 聊天模式 / 创造模式 …）。 */
+  presetLabel() {
+    if (this.agentPreset === '') return '默认模式'
+    return this.presetLabelOf(this.agentPreset)
+  }
+
+  /** 权限模式显示名（仅可查看 / 工作区内修改 / 完全权限）。 */
+  permissionLabel() {
+    const labels = { 'read-only': '仅可查看', 'workspace-write': '工作区内修改', 'danger-full-access': '完全权限' }
+    return labels[this.permissionPreset] ?? (this.permissionPreset !== '' ? this.permissionPreset : '权限未知')
   }
 
   footerText(cols) {
-    const hints =
-      this.modal === null
-        ? this.selectionRange() !== null
-          ? 'Ctrl+C 复制 · Shift+←/→ 扩选 · Esc 取消'
-          : this.scroll > 0
-            ? `已上翻 ${this.scroll} 行 · PgDn/Esc 回到底部`
-            : 'Enter 发送 · ⇧Enter 换行 · Ctrl+A 全选 · /help'
-        : this.modal.type === 'approval'
-          ? 'y 允许 · n 拒绝 · Esc 取消'
-          : '输入序号回车 · Esc 跳过'
-    return ` ${dim(hints)}`
+    const key = (text) => th.accent(text)
+    const join = (...parts) => parts.join(th.faint(' · '))
+    if (this.modal !== null) {
+      return ` ${
+        this.modal.type === 'approval'
+          ? join(`${key('y')} 允许`, `${key('n')} 拒绝`, `${key('Esc')} 取消`)
+          : join(`${key('Enter')} 提交`, `${key('Esc')} 跳过`)
+      }`
+    }
+    if (this.selectionRange() !== null) {
+      return ` ${join(`${key('Ctrl+C')} 复制`, `${key('Shift+←/→')} 扩选`, `${key('Esc')} 取消`)}`
+    }
+    // 输入框下方是「状态 + 统计」：短状态提示（8s）在最前，后面才是排队/观测态与各类统计。
+    // 放不下的项直接省略（而不是把整行截断到某个数字中间）。
+    const items = []
+    const notice = this.footerNotice !== null && Date.now() < this.footerNotice.until ? this.footerNotice : null
+    if (notice !== null) {
+      const painter =
+        notice.tone === 'warn'
+          ? th.warn
+          : notice.tone === 'err'
+            ? th.err
+            : notice.tone === 'accent'
+              ? th.accent
+              : th.muted
+      items.push(painter(notice.text))
+    }
+    // 用 BMP 几何符号（文本呈现）代替 emoji：👁/🕐 会被各家终端换成不同的 emoji 字体（彩色/单色/双宽不一）
+    if (this.pendingQueue.length > 0) items.push(th.warn(`◷ 排队 ${this.pendingQueue.length}`))
+    if (this.observing) items.push(th.accent('◉ 观测中'))
+    if (this.scrollTop < this.maxScrollTop) {
+      items.push(th.warn(`已上翻 ${Math.max(0, this.maxScrollTop - this.scrollTop)} 行`))
+    }
+    const context = this.contextInfo()
+    if (context !== null) {
+      const percent = Math.round((context.used / context.window) * 100)
+      const plain = `ctx ${formatTokens(context.used)}/${formatTokens(context.window)} ${percent}%`
+      const tone = percent >= 85 ? th.err : percent >= 60 ? th.warn : th.ok
+      items.push(tone(plain))
+    }
+    const stats = this.usageStats()
+    if (stats.hit !== null) items.push(th.muted(`缓存命中 ${Math.round(stats.hit * 100)}%`))
+    if (stats.input + stats.output > 0) {
+      items.push(th.faint(`输入 ${formatTokens(stats.input)} · 输出 ${formatTokens(stats.output)}`))
+    }
+    const sep = th.faint('  ·  ')
+    const kept = []
+    let used = 0
+    for (const item of items) {
+      const width = visibleWidth(item)
+      if (kept.length === 0) {
+        kept.push(truncateText(item, Math.max(1, cols - 1)))
+        used = visibleWidth(kept[0])
+        continue
+      }
+      if (used + 5 + width > cols - 1) continue
+      kept.push(item)
+      used += 5 + width
+    }
+    if (kept.length === 0) return ''
+    return ` ${kept.join(sep)}`
+  }
+
+  /** 底栏顶部的短状态提示（如「已获取会话所有权…」）；几秒后自动回到统计行。 */
+  setFooterNotice(text, tone = 'muted', ms = 8000) {
+    if (typeof text !== 'string' || text === '') return
+    this.footerNotice = { text, tone, until: Date.now() + ms }
+    if (this.footerNoticeTimer !== null) clearTimeout(this.footerNoticeTimer)
+    this.footerNoticeTimer = setTimeout(() => {
+      this.footerNoticeTimer = null
+      this.footerNotice = null
+      this.requestRender()
+    }, ms)
+    this.footerNoticeTimer.unref?.()
   }
 
   /**
@@ -2217,7 +2857,7 @@ export class InkApp {
           if (visTo > visFrom) shown = this.highlightCells(shown, visFrom, visTo)
         }
       }
-      rows.push(`${index === 0 ? cyan('❯') : ' '} ${shown}`)
+      rows.push(`${index === 0 ? th.accent('❯') : ' '} ${shown}`)
       if (cursorHere) {
         cursorCol = Math.max(0, Math.min(avail, (lead === '' ? 0 : 1) + Math.max(0, cursorCells - offset)))
       }
@@ -2228,7 +2868,7 @@ export class InkApp {
   /** 卡片上下边框：左侧留一格，和正文的缩进对齐。 */
   cardBorder(cols, left, right) {
     const width = Math.max(6, cols - 1)
-    return ` ${dim(`${left}${'─'.repeat(width - 2)}${right}`)}`
+    return ` ${th.border(`${left}${'─'.repeat(width - 2)}${right}`)}`
   }
 
   /** 卡片内的一行：左右各留一格内边距，右侧补齐到边框。 */
@@ -2237,7 +2877,7 @@ export class InkApp {
     const inner = width - 4
     const clipped = truncateAnsi(content, inner)
     const pad = ' '.repeat(Math.max(0, inner - visibleWidth(clipped)))
-    return ` ${dim('│')} ${clipped}${pad} ${dim('│')}`
+    return ` ${th.border('│')} ${clipped}${pad} ${th.border('│')}`
   }
 
   modalText() {
@@ -2245,20 +2885,22 @@ export class InkApp {
     if (modal.type === 'approval') {
       const request = modal.request
       const reason = request.displayReason?.zh ?? request.displayReason?.en ?? request.reason
-      const head = ` ${yellow('工具需要批准')} ${bold(request.toolName)}${request.callId ? dim(` · ${request.callId}`) : ''}`
-      const detail = reason ? ` ${dim(String(reason).slice(0, 120))}` : ''
-      return [truncateText(head, 200), truncateText(detail || ' ', 200)]
+      const head = `${th.warn('◆ 工具需要批准')}  ${th.accentBold(request.toolName ?? '')}${request.callId ? th.faint(` · ${request.callId}`) : ''}`
+      const detail = reason ? `${th.faint('理由')}  ${th.muted(String(reason).slice(0, 160))}` : ' '
+      return [head, detail]
     }
     const questions = modal.request.questions ?? []
     const question = questions[modal.index]
     if (question === undefined) return [' ']
-    const head = ` ${magenta('提问')} ${bold(question.header ?? question.question)}`
-    const options = (question.options ?? []).map((option, i) => `${i + 1}. ${option.label}`).join('  ')
-    const typed = modal.typed === '' ? dim('（输入序号或自定义回答）') : modal.typed
-    const lines = [truncateText(head, 200), truncateText(` ${question.question}`, 200)]
-    if (options !== '') lines.push(truncateText(` ${options}`, 200))
-    lines.push(truncateText(` › ${typed}`, 200))
-    return lines
+    const head = `${th.accent('? 提问')}  ${th.title(question.header ?? question.question)}`
+    const options = (question.options ?? [])
+      .map((option, i) => `${th.accent(`${i + 1}.`)} ${th.muted(option.label)}`)
+      .join('  ')
+    const typed = modal.typed === '' ? th.faint('输入序号或自定义回答') : th.title(modal.typed)
+    const lines = [head, th.muted(question.question)]
+    if (options !== '') lines.push(options)
+    lines.push(`${th.accent('›')} ${typed}`)
+    return lines.length === 0 ? [' '] : lines
   }
 
   /**
@@ -2304,7 +2946,7 @@ export class InkApp {
       const row = top + i
       if (row < 0 || row >= bodyRows) continue
       if (window[row] !== '' && !this.whaleSplash) continue
-      window[row] = ' '.repeat(left) + dim(art[i])
+      window[row] = ' '.repeat(left) + th.faint(art[i])
     }
   }
 
@@ -2345,6 +2987,31 @@ export class InkApp {
     }, 120)
   }
 
+  /** 累计一轮 usage（未缓存输入 / 输出 / 缓存读 / 缓存写），用于底部统计。 */
+  addUsage(usage) {
+    if (usage === undefined || usage === null) return
+    this.usage.input += usage.inputTokens ?? 0
+    this.usage.output += usage.outputTokens ?? 0
+    this.usage.cacheRead += usage.cacheReadTokens ?? 0
+    this.usage.cacheWrite += usage.cacheWriteTokens ?? 0
+  }
+
+  /** 累计 token 统计与缓存命中率（缓存读 ÷（输入 + 缓存读 + 缓存写），参照 DSH 统计口径）。 */
+  usageStats() {
+    const input = this.usage.input ?? 0
+    const output = this.usage.output ?? 0
+    const cacheRead = this.usage.cacheRead ?? 0
+    const cacheWrite = this.usage.cacheWrite ?? 0
+    const promptTotal = input + cacheRead + cacheWrite
+    return {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      hit: promptTotal > 0 ? cacheRead / promptTotal : null,
+    }
+  }
+
   /** 上下文占用：token-meter 的投影（有就显示，没有就不显示）。 */
   contextInfo() {
     const now = Date.now()
@@ -2368,49 +3035,387 @@ export class InkApp {
   }
 
   /** 输入框上方的状态行：项目 · 分支 · 上下文占用。 */
+  /** 输入框上方的状态行：上下文占用 · 分支 · 模型 · 排队/观测 · 工作目录。 */
   statusLine(cols) {
     const cwd = this.currentCwd()
     const name = cwd.split('/').filter((part) => part !== '').pop() ?? cwd
-    const parts = [`≫ ${name}`]
-    if (this.pendingQueue.length > 0) parts.push(`🕐 排队 ${this.pendingQueue.length}`)
-    if (this.observing) parts.push('👁 观测中')
-    if (this.git !== null) parts.push(`${this.git.branch}${this.git.dirty ? '*' : ''}`)
-    const context = this.contextInfo()
-    if (context !== null) {
-      const percent = Math.round((context.used / context.window) * 100)
-      parts.push(`ctx ${formatTokens(context.used)}/${formatTokens(context.window)} ${percent}%`)
-    } else if (this.usage.input + this.usage.output > 0) {
-      parts.push(`↑${formatTokens(this.usage.input)} ↓${formatTokens(this.usage.output)}`)
+    const items = []
+    const add = (text, plain, priority) => items.push({ text, plain, priority })
+    if (this.git !== null) {
+      const plain = `${this.git.branch}${this.git.dirty ? '*' : ''}`
+      add(th.accent(plain), plain, 2)
     }
-    return dim(truncateText(` ${parts.join('  ·  ')}`, cols))
+    if (this.modelLabel !== '') add(th.model(this.modelLabel), this.modelLabel, 3)
+    if (name !== '') add(th.faint(name), name, 4)
+    const sep = th.faint('  ·  ')
+    const sepWidth = 5
+    const widthOf = (list) =>
+      list.reduce((sum, item) => sum + visibleWidth(item.plain), 0) + Math.max(0, list.length - 1) * sepWidth
+    let list = items
+    while (list.length > 1 && widthOf(list) > cols - 1) {
+      const lowest = list.reduce((a, b) => (b.priority > a.priority ? b : a))
+      list = list.filter((item) => item !== lowest)
+    }
+    return ` ${list.map((item) => item.text).join(sep)}`
   }
 
-  bodyLines(cols) {
-    const width = Math.max(4, cols - 3)
+  /** 空会话欢迎卡片（居中显示在正文区）。 */
+  welcomeLines(cols) {
+    const W = Math.max(28, Math.min(cols - 2, 72))
+    const inner = W - 4
+    const padTo = (text) => {
+      const clipped = truncateAnsi(text, inner)
+      return `${clipped}${' '.repeat(Math.max(0, inner - visibleWidth(clipped)))}`
+    }
+    const row = (text) => `${th.border('│')} ${padTo(text)} ${th.border('│')}`
+    const cwd = this.currentCwd()
+    const branch = this.git !== null ? `${this.git.branch}${this.git.dirty ? '*' : ''}` : '—'
+    const rows = [
+      `${th.title('dsh-tui-ink')}  ${th.faint('DeepSeek Harness')}${this.buildLabel ? `  ${th.faint(`build ${this.buildLabel}`)}` : ''}`,
+      '',
+      `${th.faint('目录')}  ${th.muted(cwd)}`,
+      `${th.faint('模型')}  ${th.muted(this.modelLabel || '（未选择）')}`,
+      `${th.faint('分支')}  ${th.muted(branch)}`,
+      '',
+      `${th.accent('/resume')} ${th.muted('继续最近的会话')}   ${th.accent('/new')} ${th.muted('新建会话')}`,
+      `${th.accent('/help')} ${th.muted('查看全部命令')}   ${th.accent('@')} ${th.muted('引用文件')}   ${th.accent('/')} ${th.muted('命令菜单')}`,
+    ]
+    const lines = [th.border(`╭${'─'.repeat(W - 2)}╮`)]
+    for (const text of rows) lines.push(row(text))
+    lines.push(th.border(`╰${'─'.repeat(W - 2)}╯`))
+    return lines
+  }
+
+  /** 把欢迎卡片垂直居中放进正文区。 */
+  welcomeWindow(cols, bodyRows) {
+    const lines = this.welcomeLines(cols)
+    if (lines.length >= bodyRows) return lines.slice(0, bodyRows)
+    const top = Math.floor((bodyRows - lines.length) / 2)
+    return [...new Array(top).fill(''), ...lines, ...new Array(bodyRows - lines.length - top).fill('')]
+  }
+
+  // ── 思考过程（turn process）：对齐 App 的 TurnProcessNodeView / ChatGroupSeat 两层 ──
+  /** 清掉切会话/重放时的思考过程跟踪状态。 */
+  resetProcessState() {
+    this.turnStates = []
+    this.currentTurnState = null
+    this.currentGroup = null
+    this.currentTurn = null
+    this.toolEntries = new Map()
+    this.toolOpen = undefined
+    this.turnStartedAt = 0
+    this.turnHeaderHits = new Map()
+  }
+
+  beginTurn(data, time) {
+    this.turnStartedAt = Number.isFinite(time) ? time : 0
+    this.currentTurn = data?.turn ?? null
+    this.currentTurnState = null
+    this.currentGroup = null
+  }
+
+  endTurn(time, reason) {
+    const state = this.currentTurnState
+    if (state !== null && !state.closed) {
+      state.closed = true
+      state.endedAt = Number.isFinite(time) ? time : Date.now()
+      state.reason = reason?.kind ?? null
+    }
+    this.currentGroup = null
+    this.currentTurnState = null
+    this.turnStartedAt = 0
+    const kind = reason?.kind
+    // 有过程块时，完成/中断/取消由 turn header（已完成，用时… / 已停止）表达，不再推 info；
+    // 错误仍要 push 详情，其它未知结束原因保留旧文案。
+    if (state !== null && state.groups.length > 0 && (kind === 'completed' || kind === 'interrupted' || kind === 'aborted')) {
+      return
+    }
+    this.pushTurnEnd(reason)
+  }
+
+  /** 懒创建 turn 的 process 状态（出现 reasoning / 工具才建，避免插到 user/message 之前）。 */
+  ensureTurnState(turn, time) {
+    if (this.currentTurnState !== null && this.currentTurnState.turn === turn) return this.currentTurnState
+    const state = {
+      turn: turn ?? null,
+      startedAt: this.turnStartedAt || (Number.isFinite(time) ? time : Date.now()),
+      endedAt: null,
+      reason: null,
+      closed: false,
+      open: false,
+      header: null,
+      groups: [],
+    }
+    this.turnStates.push(state)
+    this.currentTurnState = state
+    this.currentGroup = null
+    return state
+  }
+
+  /** 一个过程组 = reply / 用户输入之间的一段工具循环（对齐 App process-groups 的 flush 边界）。 */
+  ensureGroup(turn, time) {
+    const state = this.ensureTurnState(turn, time)
+    if (this.currentGroup !== null && this.currentGroup._state === state) return this.currentGroup
+    const group = { kind: 'process-group', turn: state.turn, members: [], _state: state }
+    state.groups.push(group)
+    if (state.header === null) state.header = group
+    this.entries.push(group)
+    this.trimEntries()
+    this.currentGroup = group
+    return group
+  }
+
+  /** reply / 用户输入 / turn 结束把当前过程组切开。 */
+  flushGroup() {
+    this.currentGroup = null
+  }
+
+  noteReasoning(turn, time, text) {
+    if (typeof text !== 'string' || text === '') return
+    const group = this.ensureGroup(turn, time)
+    const last = group.members[group.members.length - 1]
+    if (last !== undefined && last.type === 'reasoning') last.text = text
+    else group.members.push({ type: 'reasoning', text })
+  }
+
+  noteToolCall(turn, time, data) {
+    const group = this.ensureGroup(turn, time)
+    const name = data.name ?? 'tool'
+    const args = formatArguments(data.arguments)
+    const item = {
+      kind: 'tool',
+      callId: data.callId,
+      toolName: name,
+      toolArgs: args,
+      toolStatus: 'running',
+      startedAt: Number.isFinite(time) ? time : undefined,
+      text: `${name} ${args}`.trim(),
+    }
+    group.members.push(item)
+    if (data.callId !== undefined) this.toolEntries.set(data.callId, item)
+  }
+
+  noteToolResult(data, time) {
+    const callId = data.message?.toolCallId ?? data.message?.source?.callId ?? data.callId
+    const item = callId === undefined ? undefined : this.toolEntries.get(callId)
+    if (item === undefined) return
+    this.toolEntries.delete(callId)
+    item.kind = 'tool-done'
+    item.toolStatus = data.error ? 'failed' : 'done'
+    if (Number.isFinite(time) && Number.isFinite(item.startedAt)) {
+      item.duration = Math.max(0, time - item.startedAt)
+    }
+    if (data.error) item.toolError = String(data.error?.message ?? data.error ?? '').slice(0, 160)
+  }
+
+  /** 一个过程组里的工具类别计数（App processActivity 口径：按次数降序，并列按首次出现）。 */
+  groupCounts(group) {
+    const counts = new Map()
+    const first = new Map()
+    let at = 0
+    for (const member of group.members) {
+      if (member.type === 'reasoning') continue
+      const cat = processCategory(member.toolName)
+      if (!counts.has(cat)) first.set(cat, at++)
+      counts.set(cat, (counts.get(cat) ?? 0) + 1)
+    }
+    return [...counts.entries()]
+      .map(([kind, count]) => ({ kind, count }))
+      .sort((a, b) => b.count - a.count || first.get(a.kind) - first.get(b.kind))
+  }
+
+  /** 已完成过程组的标题（照 App processTitle：前 3 类；2 类用「并」并省重复「已」；>3 加「等」）。 */
+  groupSummaryText(group) {
+    const counts = this.groupCounts(group)
+    const labels = counts.slice(0, 3).map(({ kind }) => PROCESS_DONE_LABEL[kind] ?? PROCESS_DONE_LABEL.tools)
+    if (labels.length === 0) return PROCESS_DONE_LABEL.thinking
+    if (labels.length === 1) return labels[0]
+    const cont = (label) => label.charAt(0).toLowerCase() + label.slice(1)
+    if (labels.length === 2) {
+      const shared = labels[0].startsWith('已') && labels[1].startsWith('已')
+      return `${labels[0]}并${cont(shared ? labels[1].slice(1) : labels[1])}`
+    }
+    const title = [labels[0], ...labels.slice(1).map(cont)].join('，')
+    return counts.length > 3 ? `${title}等` : title
+  }
+
+  /** 进行中过程组的标题：有 running 工具 → 正在…；否则「已读……，正在思考下一步」/ 正在分析请求。 */
+  groupLiveText(group) {
+    const running = [...group.members]
+      .reverse()
+      .find((member) => member.type !== 'reasoning' && member.toolStatus === 'running')
+    if (running !== undefined) {
+      const base = PROCESS_LIVE_LABEL[processCategory(running.toolName)] ?? PROCESS_LIVE_LABEL.tools
+      return running.toolArgs ? `${base} · ${running.toolArgs}` : base
+    }
+    if (group.members.some((member) => member.type !== 'reasoning')) {
+      return `${this.groupSummaryText(group)}，正在思考下一步`
+    }
+    return PROCESS_LIVE_LABEL.thinking
+  }
+
+  /** 展开时的过程成员：reasoning 全文 + 工具行。 */
+  groupMemberLines(group, cols) {
     const out = []
-    for (const entry of this.entries) {
-      const prefix =
-        entry.kind === 'user'
-          ? ` ${cyan('›')} `
-          : entry.kind === 'error'
-            ? ` ${red('✗')} `
-            : entry.kind === 'tool' || entry.kind === 'tool-done'
-              ? ` ${dim('·')} `
-              : '   '
-      if (entry.kind === 'assistant' && entry.markdown) {
-        for (const line of this.renderedMarkdown(entry, width)) out.push(`${prefix}${line}`)
-        continue
-      }
-      const text = entry.kind === 'error' ? red(entry.text) : entry.kind === 'info' ? dim(entry.text) : entry.text
-      const wrapped = wrapText(text, width)
-      for (let i = 0; i < wrapped.length; i++) {
-        out.push(`${i === 0 ? prefix : '   '}${wrapped[i]}`)
+    for (const member of group.members) {
+      if (member.type === 'reasoning') {
+        if (typeof member.text !== 'string' || member.text === '') continue
+        const wrapped = wrapText(member.text, Math.max(8, cols - 5))
+        out.push(`   ${th.faint(`✻ 思考 ${member.text.length} 字`)}`)
+        for (const line of wrapped) out.push(`   ${th.faint(line)}`)
+      } else {
+        out.push(`  ${this.toolRow(member, Math.max(8, cols - 2))}`)
       }
     }
     return out
   }
 
-  async quit(code) {
+  turnHeaderText(state) {
+    if (state.reason === 'aborted' || state.reason === 'interrupted') return '已停止'
+    if (state.reason === 'error') return '处理失败'
+    if (Number.isFinite(state.startedAt) && Number.isFinite(state.endedAt)) {
+      return `已完成，用时 ${formatRunDuration(Math.max(1000, state.endedAt - state.startedAt))}`
+    }
+    return '已完成'
+  }
+
+  /** 展开/收起某 turn 的思考过程；已结束的展开时别让 followBottom 把 header 滚出屏幕。 */
+  toggleTurnProcess(state) {
+    if (state === undefined || state === null) return
+    state.open = !state.open
+    if (state.closed) {
+      if (state.open) this.followBottom = false
+      else this.followBottom = true
+    }
+    this.requestRender()
+  }
+
+  /**
+   * 一个过程组的行：turn 结束后折叠成「已完成，用时…」一行（Ctrl+O / 点击展开）；
+   * 运行中显示实时活动标题 + 最近几行过程（封顶，跟底）。
+   * @returns {{ lines: string[], click: number | null }} click = 可点击切换的本地行号
+   */
+  turnProcessLines(group, cols) {
+    const state = group._state
+    const isHeader = state.header === group
+    const lastGroup = state.groups[state.groups.length - 1]
+    const out = []
+    let click = null
+    const push = (line, clickable = false) => {
+      if (clickable && click === null) click = out.length
+      out.push(line)
+    }
+    if (state.closed) {
+      if (!state.open) {
+        if (isHeader) push(` ${th.muted('▸')} ${th.muted(this.turnHeaderText(state))}`, true)
+        return { lines: out, click }
+      }
+      if (isHeader) push(` ${th.muted('▾')} ${th.muted(this.turnHeaderText(state))}`, true)
+      push(`   ${th.faint(this.groupSummaryText(group))}`)
+      for (const line of this.groupMemberLines(group, cols)) out.push(line)
+      return { lines: out, click }
+    }
+    // 运行中：最新一组显示「正在…」标题 + 封顶的最近过程行；之前的组只留一行摘要
+    const spinner = SPINNER[this.spinnerFrame % SPINNER.length]
+    if (state.open) {
+      if (group === lastGroup) {
+        push(` ${th.warn(spinner)} ${th.muted(this.groupLiveText(group))}`, true)
+      } else {
+        push(`   ${th.faint(this.groupSummaryText(group))}`)
+      }
+      for (const line of this.groupMemberLines(group, cols)) out.push(line)
+      return { lines: out, click }
+    }
+    if (group === lastGroup) {
+      push(` ${th.warn(spinner)} ${th.muted(this.groupLiveText(group))}`, true)
+      const lines = this.groupMemberLines(group, cols)
+      const shown = lines.slice(-PROCESS_PREVIEW_ROWS)
+      if (lines.length > shown.length) out.push(`   ${th.faint('…')}`)
+      out.push(...shown)
+    } else {
+      push(`   ${th.faint(this.groupSummaryText(group))}`)
+    }
+    return { lines: out, click }
+  }
+
+  /** 转录正文 + 每条用户消息占用的行区间（吸顶用）。 */
+  bodyLayout(cols) {
+    const width = Math.max(4, cols - 3)
+    const out = []
+    const userSpans = []
+    const turnHits = []
+    for (const entry of this.entries) {
+      if (entry.kind === 'user') {
+        // 用户消息走独立组件：整行铺满（不缩进、不留右边距），上下各留一行空白当 margin
+        const startLine = out.length
+        out.push('')
+        for (const line of renderUserMessage(entry.text, cols)) out.push(line)
+        out.push('')
+        userSpans.push({ start: startLine, end: out.length })
+        continue
+      }
+      if (entry.kind === 'panel') {
+        out.push(` ${truncateAnsi(entry.text, Math.max(4, cols - 1))}`)
+        continue
+      }
+      if (entry.kind === 'process-group') {
+        const { lines, click } = this.turnProcessLines(entry, cols)
+        const baseIndex = out.length
+        for (const line of lines) out.push(truncateAnsi(line, cols))
+        if (click !== null) turnHits.push({ index: baseIndex + click, state: entry._state })
+        continue
+      }
+      if (entry.kind === 'tool' || entry.kind === 'tool-done') {
+        out.push(this.toolRow(entry, cols))
+        continue
+      }
+      if (entry.kind === 'error' || entry.kind === 'info') {
+        const prefix = entry.kind === 'error' ? ` ${th.err('✗')} ` : ` ${th.faint('·')} `
+        const wrapped = wrapText(entry.text, width)
+        for (let i = 0; i < wrapped.length; i++) {
+          const line = entry.kind === 'error' ? th.err(wrapped[i]) : th.muted(wrapped[i])
+          out.push(`${i === 0 ? prefix : '   '}${line}`)
+        }
+        continue
+      }
+      if (entry.kind === 'assistant' && entry.markdown) {
+        for (const line of this.renderedMarkdown(entry, width)) out.push(`   ${line}`)
+        continue
+      }
+      const wrapped = wrapText(entry.text, width)
+      for (let i = 0; i < wrapped.length; i++) {
+        out.push(`${i === 0 ? '   ' : '   '}${wrapped[i]}`)
+      }
+    }
+    return { lines: out, userSpans, turnHits }
+  }
+
+  /** 一条工具调用行：状态图标 + 工具名 + 参数 + 耗时（/错误摘要）。 */
+  toolRow(entry, cols) {
+    const status = entry.toolStatus ?? (entry.kind === 'tool' ? 'running' : 'done')
+    const icon =
+      status === 'running'
+        ? th.warn(SPINNER[this.spinnerFrame % SPINNER.length])
+        : status === 'failed'
+          ? th.err('✗')
+          : th.ok('✓')
+    const name = entry.toolName !== undefined ? th.accentBold(entry.toolName) : ''
+    const args = entry.toolArgs !== undefined ? entry.toolArgs : String(entry.text ?? '')
+    const duration =
+      Number.isFinite(entry.duration) && entry.duration >= 0 ? ` ${th.faint(formatDuration(entry.duration))}` : ''
+    const head = name === '' ? ` ${icon} ` : ` ${icon} ${name} `
+    const tail = entry.toolStatus === 'failed' && typeof entry.toolError === 'string' && entry.toolError !== ''
+      ? ` ${th.err(entry.toolError)}`
+      : ''
+    const room = Math.max(4, cols - visibleWidth(head) - visibleWidth(duration) - visibleWidth(tail) - 1)
+    return `${head}${th.muted(truncateText(args, room))}${duration}${tail}`
+  }
+
+  bodyLines(cols) {
+    return this.bodyLayout(cols).lines
+  }
+
+    async quit(code) {
     if (this.quitting) return
     this.quitting = true
     await this.shutdown()
@@ -2422,6 +3427,12 @@ export class InkApp {
 
 function shortId(id) {
   return String(id).replace(/^session-/, '').slice(0, 8)
+}
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`
 }
 
 function formatTokens(value) {
@@ -2446,6 +3457,16 @@ function extractText(message) {
     .filter((block) => block?.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('')
+}
+
+/** assistant/message 里的 reasoning 块（目前只用于折叠的思考过程块）。 */
+function extractReasoning(message) {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block?.type === 'reasoning' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
 }
 
 

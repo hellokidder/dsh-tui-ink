@@ -40,7 +40,29 @@ export class DshAutocompleteProvider {
   async getSuggestions(lines, line, col, options) {
     // 每次弹菜单前刷新一次技能目录（内部有 3 秒缓存）
     await this.app.refreshSkills?.()
-    return this.current().getSuggestions(lines, line, col, options)
+    const result = await this.current().getSuggestions(lines, line, col, options)
+    if (result === null || result === undefined) return result
+    try {
+      const currentLine = lines?.[line] ?? ''
+      const before = currentLine.slice(0, col).trimStart()
+      const isCommandContext = before.startsWith('/') && !before.includes(' ')
+      if (!isCommandContext || !Array.isArray(result.items)) return result
+      const items = result.items.map((item) => ({
+        ...item,
+        ...(typeof item.value === 'string' && item.label === item.value ? { label: `/${item.value}` } : {}),
+      }))
+      // 渐进披露：只敲了裸 `/` 时先只列常用命令；输入字母后在全量里过滤
+      if (before === '/') {
+        const primary = this.app.primaryCommands?.()
+        if (primary !== undefined && primary.size > 0) {
+          const filtered = items.filter((item) => primary.has(String(item.value ?? '')))
+          if (filtered.length > 0) return { ...result, items: filtered }
+        }
+      }
+      return { ...result, items }
+    } catch {
+      return result
+    }
   }
 
   applyCompletion(lines, line, col, item, prefix) {

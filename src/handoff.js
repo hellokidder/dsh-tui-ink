@@ -1,8 +1,10 @@
 /**
  * 会话交接（handoff）的文件协议：放在会话目录里的两个小 JSON。
  *
- *   handoff.request.json  请求方写：{ from: 'ui'|'peer', pid, at, reason }
- *   handoff.ack.json      持有方写：{ by: 'ui'|'peer', status: 'released'|'needs-ui', at }
+ *   handoff.request.json      请求方写（TUI → App peer）：{ from: 'ui', pid, at }
+ *   handoff.ack.json          持有方写：{ by: 'ui'|'peer', status: 'released'|'needs-ui'|'waiting', at }
+ *   handoff.app-request.json  App 端输入触发（App peer → TUI）：{ from: 'app', pid, at }
+ *   handoff.app-ack.json      TUI 写：{ by: 'tui', status: 'waiting'|'released'|'needs-ui', at }
  *
  * 所有权仍然由内核 flock（session.lock）裁决，这两个文件只负责"告知/协商"，
  * 所以坏掉的请求文件永远不会让会话无法打开（读句柄不需要锁）。
@@ -26,6 +28,18 @@ export function requestPath(home, id) {
 export function ackPath(home, id) {
   const dir = sessionDir(home, id)
   return dir === undefined ? undefined : join(dir, 'handoff.ack.json')
+}
+
+/** 反向交接：App 端用户输入时写给 TUI 的让出请求。 */
+export function appRequestPath(home, id) {
+  const dir = sessionDir(home, id)
+  return dir === undefined ? undefined : join(dir, 'handoff.app-request.json')
+}
+
+/** 反向交接的应答（TUI 写：waiting / released / needs-ui）。 */
+export function appAckPath(home, id) {
+  const dir = sessionDir(home, id)
+  return dir === undefined ? undefined : join(dir, 'handoff.app-ack.json')
 }
 
 export function readJson(path) {

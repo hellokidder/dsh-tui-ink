@@ -6,6 +6,7 @@
  */
 import { marked } from 'marked'
 import { charWidth, dim, paint } from './text.js'
+import { border as themeBorder, heading as themeHeading, muted as themeMuted, sgr as themeSgr } from './theme.js'
 
 const BOLD = '\x1b[1m'
 const ITALIC = '\x1b[3m'
@@ -18,8 +19,12 @@ const STYLE_CODES = {
   bold: BOLD,
   italic: ITALIC,
   underline: UNDERLINE,
-  code: DIM,
   dim: DIM,
+}
+
+/** 行内代码用主题的 code token（没有颜色时退回 dim）。 */
+function codePrefix() {
+  return themeSgr('code') || DIM
 }
 
 /** 一段带样式的文本。 */
@@ -27,7 +32,8 @@ const seg = (text, ...styles) => ({ text, styles })
 
 function styled(segment) {
   if (segment.styles.length === 0) return segment.text
-  return `${segment.styles.map((name) => STYLE_CODES[name] ?? '').join('')}${segment.text}${RESET}`
+  const prefixes = segment.styles.map((name) => (name === 'code' ? codePrefix() : (STYLE_CODES[name] ?? '')))
+  return `${prefixes.join('')}${segment.text}${RESET}`
 }
 
 /** 把带 ANSI 的行按可见宽度截断（防止超宽把布局撑坏）。 */
@@ -209,14 +215,14 @@ function renderTable(token, width) {
     }
   }
 
-  const border = (left, middle, right) => dim(`${left}${widths.map((w) => '─'.repeat(w + 2)).join(middle)}${right}`)
+  const border = (left, middle, right) => themeBorder(`${left}${widths.map((w) => '─'.repeat(w + 2)).join(middle)}${right}`)
   const row = (cells, bold) => {
     const parts = cells.map((cell, index) => {
       const text = clipLine(cell.map(styled).join(''), widths[index])
       const padded = padCell(text, widths[index], align[index])
       return bold ? `${BOLD}${padded}${RESET}` : padded
     })
-    return `${dim('│')}${parts.map((part) => ` ${part} `).join(dim('│'))}${dim('│')}`
+    return `${themeBorder('│')}${parts.map((part) => ` ${part} `).join(themeBorder('│'))}${themeBorder('│')}`
   }
 
   if (budget < columns * 3) {
@@ -258,7 +264,7 @@ export function renderMarkdown(text, width) {
       case 'heading': {
         const styles = token.depth === 1 ? ['bold', 'underline'] : token.depth === 2 ? ['bold'] : ['bold', 'dim']
         for (const [index, line] of wrapSegments(inlineSegments(token.tokens), width).entries()) {
-          lines.push(token.depth <= 2 ? paint('36', line) : line)
+          lines.push(token.depth <= 2 ? themeHeading(line) : line)
           if (index > 0) break
         }
         break
@@ -268,12 +274,12 @@ export function renderMarkdown(text, width) {
         break
       case 'code': {
         for (const line of String(token.text).split('\n')) {
-          lines.push(dim(`  ${line}`))
+          lines.push(themeMuted(`  ${line}`))
         }
         break
       }
       case 'blockquote':
-        for (const inner of renderMarkdown(token.text, Math.max(8, width - 2))) lines.push(`${dim('│ ')}${dim(stripAnsi(inner))}`)
+        for (const inner of renderMarkdown(token.text, Math.max(8, width - 2))) lines.push(`${themeBorder('│ ')}${themeMuted(stripAnsi(inner))}`)
         break
       case 'list': {
         let index = Number(token.start ?? 1)

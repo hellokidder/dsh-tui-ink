@@ -3,6 +3,10 @@
 一个长在 DeepSeek Harness 插件树里的终端 UI。不 fork dsh、不新增服务，只是最后一个
 接管终端的插件：会话、模型调用、工具执行、审批策略全部仍然由宿主拥有。
 
+> **核心模型：[docs/ownership.md](docs/ownership.md) —— 所有权 · 观测 · 排队。**
+> 一个会话同一时刻只有一个写者，但可以有很多观察者；想写的窗口先说一声、排队，等对方
+> 跑完当前回合再让出——不抢、不断、不丢消息。整个 TUI 围着这套思路建。
+
 ## 跑起来
 
 用你真实的 `tui` profile（关掉 dsh-tui-pi，换成这个 UI；profile 本身不会被改）：
@@ -23,11 +27,53 @@ dsh --profile tui --patch "$PWD/dev/overlay-tui.yml"
 npm run preview      # 打印「输入 → 流式 → 工具卡 → 审批 → 提问 → 结束」每一帧
 ```
 
+## 界面风格与主题
+
+配色统一走语义 token（[src/theme.js](src/theme.js)）：`title / accent / ok / warn / err / muted /
+faint / border / model / userBg / userFg / selectedBg / code / heading / link`，组件不再直接写 ANSI 颜色码。
+内置三套主题：`dark`（默认）、`light`、`high-contrast`。
+
+```
+/theme             查看当前主题与可选值
+/theme light       切换并写入 ~/.dsh/tui-ink-theme.json（启动时读取）
+```
+
+`DSH_TUI_INK_THEME=light` 可临时覆盖；`NO_COLOR=1` 时所有样式退化为纯文本。
+
+## 顶栏 / 状态栏 / 页脚
+
+- **顶栏**：` 标题 · [对话模式] [权限模式]`，模式和权限是彩色 chip（完全权限用黄色，计划模式再追加
+  `[计划模式]`）；运行中在末尾显示 spinner（默认圆点 `⣾⣽⣻⢿⡿⣟⣯⣷`），空闲不显示文字。样式可用 `/spinner` 切换（`braille` 圆点 / `pie` 扇形 ◴◷◶◵ / `square` 方块 ◰◳◲◱ / `sparkle` 闪星 ·✢✳✶✻✽ / `line` 斜线 |/-\ / `dots` braille 小点 / `half` 半圆 ◐◓◑◒），偏好存 `~/.dsh/tui-ink-spinner.json`，`DSH_TUI_INK_SPINNER` 环境变量优先。
+- **状态栏**（输入框上方，与正文区之间空一行留出呼吸空间）：`git 分支 · 模型 · 工作目录`，各段用语义色；
+  窄屏按优先级省略低优先级项（目录 → 模型 → 分支 …），不会直接截断。
+- **底栏**（输入框下方）：不再放通用按键提示，只显示状态和统计——
+  `◉ 观测中` / `◷ 排队 N`（在 watch 或排队时）、`已上翻 N 行`（滚动时）、
+  `ctx 634.8k/1.0M 61%`（上下文占用，按占用率变绿/黄/红）、`缓存命中 99%`、`输入 2.8M · 输出 675.0k`。
+  - `输入` = 累计未缓存输入 tokens（每轮 `usage.inputTokens`）；`输出` = 累计输出 tokens（`usage.outputTokens`）
+  - `缓存命中` = 缓存读 ÷（输入 + 缓存读 + 缓存写），与 App 的会话统计口径一致
+  - 弹窗打开或正在选区时，底栏临时切换为对应的按键提示（此时按键提示仍然必要）
+  - 状态型提示（`只读观察 <id> · … · 历史 N 条`、`已获取会话所有权…`、`占用者正在收尾…`）也显示这里，
+    8 秒后自动回到统计行；**不写进转录正文**
+- **空会话首页**：鲸鱼动画播完后显示一张欢迎卡片（目录/模型/分支/build + 常用入口）；
+  鲸鱼仅在启动动画与 `/orca` 时出现，不再长期盖在正文上。
+- **思考过程（turn process，对齐 DSH App 的 TurnProcessNodeView / ChatGroupSeat）**：每个 turn
+  一个过程块。运行中：spinner + 实时活动标题（`正在分析请求` / `正在运行命令 · <参数>`）+
+  过程区只显示**最近 5 行**（封顶、跟底，上面有 `…` 省略）；结束后折叠成一行
+  `▸ 已完成，用时 2分49秒`（中断/取消 → `已停止`，出错 → `处理失败`）。
+  `Ctrl+O` 或**点击这行**展开/收起最近 turn 的过程：按 App 口径每个「reply / 用户输入之间」的
+  过程组一段（通常一个 turn 一组），组标题如 `已读取文件，执行了命令`（按调用次数降序、前 3 类，
+  2 类用「并」），下面是 reasoning 全文 + 逐条工具行；不再做二级折叠。运行中展开可看全过程。
+- **工具调用行**：统一组件渲染——运行中黄色 spinner、完成绿色 ✓ + 耗时、失败红色 ✗ + 错误摘要：
+  ` ⠋ bash ls -la` / ` ✓ bash ls -la 420ms` / ` ✗ read_file src/app.js 38ms ENOENT: …`
+- **弹窗 / 选择器**：审批、提问、`/resume` 选择器共用同一套主题卡片：彩色标题、整行高亮选中项、
+  底部 keycap 化的提示行。
+
 ## 按键
 
 | 键 | 作用 |
 | --- | --- |
 | `Enter` | 发送 |
+| `Ctrl+O` | 展开 / 收起最近一个 turn 的「思考过程」（也可点击标题行） |
 | `Ctrl+C` | 正在跑 → 取消本轮；输入框有字 → 清空；都空 → 退出 |
 | `Ctrl+D` | 退出 |
 | `↑` `↓` / `PgUp` `PgDn` | 翻历史 |
@@ -68,12 +114,11 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 ❯ 01) 修复会话恢复失败的 bug    dsh-tui-ink  运行中
   02) 研判 agent 审核结果修改建议  Hungry      空闲
 ...
- 数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开 · Esc 取消
+ 数字直选 · ↑↓ 移动 · ⇥/←→ 切换 · Enter 打开（只读观察；输入时获取所有权） · Esc 取消
 ```
 
-- **`!` 强占**：在普通模式下对高亮行执行强占（结束占用进程后恢复）；
-- **`/takeover`**（别名 `/steal`、`/force`）打开**同一个 picker**，标题变成「强占」，
-  选中任意一行直接走强制接管（等价于原来 `/resume <id> --force` 的逻辑）；
+- **Enter 打开 = 只读观察（watch）**：不抢写锁，立刻重放历史并跟随日志增量；
+  你输入消息时会自动获取会话所有权（不会打断占用者正在跑的一轮，等它结束再让出）；
 - **鼠标/触摸**：点某一行直接打开，点 Tab 切换，滚轮移动高亮（手机终端开着鼠标模式时可直接点）；
 - 数字 `1`–`9`：搜索框为空时**直接打开**对应行（不依赖鼠标时两个按键完成切换）；
 - `↑`/`↓` 移动，`PgUp`/`PgDn` 翻页，`Enter` 打开高亮行；
@@ -96,25 +141,90 @@ dsh 有些插件会直接 `console.warn`（例如 `llm-deepseek-api-key` 在模�
 在 alt-screen 下这些字节会落在输入框附近，看起来像多出一行乱码 —— 现在统一收进日志文件。
 退出 TUI 时会恢复 console。
 
-## 会话交接（TUI ↔ App）
+## 会话交接（TUI ↔ App）：默认 watch，输入即取所有权
+
+> 完整的设计方案（状态机 / 时序 / 文件协议 / 不变量 / 代码地图）见 [docs/ownership.md](docs/ownership.md)。本节是浓缩版。
 
 DSH 的会话是单写者：`<会话目录>/session.lock` 的内核 flock 由持有进程维持，没有过期。
-所以"切换窗口"需要显式让出/接管，本插件提供的机制：
+本插件把「切换窗口」做成**无感的 watch + 按需获取所有权**，没有独立的 takeover 模式：
 
-- `/yield`：释放写句柄（dispose agent），TUI 留在会话里变成**只读观察者**（👁 观测中），
-  其它窗口立刻可以写入；
-- 在选择器里 **Enter 一个被占用的会话**：自动进入只读观测（读句柄不占锁），
-  输入的消息先**排队**（状态行显示 🕐 排队 N），并写 `handoff.request.json` 请求交接；
-  想直接抢过来就按 `!`（或 `/takeover`）；
-- 交接成功的条件：持有者释放锁（App 里切走该会话、关闭 App，或另一个 TUI 执行 `/yield`/退出），
-  一旦锁空闲，TUI 每 600ms 重试 `agents.resume`，成功后自动接管并把排队消息按顺序发出；
-- `DSH_TUI_INK_IDLE_YIELD=60`：空闲 N 秒自动让出（默认关闭），让 App 随时能写；
+- **打开 / 切换会话（`/resume`、选择器）= 只读观察（watch）**：
+  重放全量历史（`sessionQuery.readSession`），之后每 250ms 跟读日志增量
+  （`sessionPersistence.open(id, 'read')`，读句柄不占锁），状态行显示 `◉ 观测中`；
+- **TUI 端输入消息 = 自动获取所有权**：
+  消息立刻画进转录并排队，同时写 `handoff.request.json`；每 150ms 重试 `agents.resume`，
+  占用者让出写锁的那一刻拿到所有权，然后把排队消息按顺序发出去；
+- **占用者一侧（App 的 `role: peer`，或另一个 TUI 里的 peer 行）收到请求后**：
+  - 正在跑回合（`agent.status === 'running'`）就先 `agent.whenIdle()` 等这一轮自然结束，
+    绝不中途打断（ack 写 `waiting`，TUI 提示「正在收尾当前回合」）；
+  - 回合结束（或空闲）后只释放这一个会话的写句柄（dispose 该 agent 的 Cordis 生命周期
+    effect），App Host 不退出、其他会话不受影响；写 ack `released`；
+  - 被释放的一方收到 `agent/disposed` 后自动退回只读观察（不会重复重放历史）；
+- **App 端输入 = 同样的逻辑从 App 侧触发**：
+  App 的 `session.prompt` / resume 走 `sessionController.resolveAgent`，被 TUI 持有时内核
+  返回 `session/writer-held`；App host 的 peer 拦截这个结果，写 `handoff.app-request.json`
+  请 TUI 让出——TUI 空闲就让、跑回合就等回合结束（ack 写 `waiting` → `released`），
+  peer 轮询重试 `resolveAgent` 拿到写锁后把结果照常返回，App 的发送/切换自然成功；
+- `/yield`：手动释放写句柄，TUI 留在会话里当只读观察者；`DSH_TUI_INK_IDLE_YIELD=60`
+  可让空闲 N 秒自动让出（默认关闭）；
 - 退出 TUI 时自动释放（dispose）并清掉交接痕迹。
 
-`role: peer`（可选，挂在桌面 profile 上）是同一插件包在 App 进程里的另一种模式：
-它不碰终端，只盯着活着的会话有没有交接请求，并尝试释放写锁；释放能力取决于
-DSH 是否暴露"按会话释放"的 API（见 `src/peer.js` 注释），拿不到就写 ack `needs-ui`，
-TUI 会提示"在 App 里切走该会话"。
+文件协议（都在会话目录里，`src/handoff.js`）：
+
+```
+handoff.request.json      TUI → App peer：{ from: 'ui', pid, at }
+handoff.ack.json          App peer → TUI：{ by: 'peer', status: 'waiting'|'released'|'needs-ui' }
+handoff.app-request.json  App peer → TUI：{ from: 'app', pid, at }
+handoff.app-ack.json      TUI → App peer：{ by: 'tui', status: 'waiting'|'released' }
+```
+
+### App 端 watch 桥（host peer 里）
+
+TUI 拿着写锁时，App 的客户端没法从 host 拿到 live session 事件，原本会退化成「冷读」：
+
+- 冷读遇到未闭合的回合会在内存里补一条 `turn/end interrupted` → App 渲染成红色「任务已停止」；
+- host 发 `api-session/removed` 后 App 把会话从列表里移除、输入框禁用（`removed=true`）。
+
+App host 的 peer 在把会话让给 TUI 之后继续替客户端「跟读」并桥接：
+
+- **事件桥**：用只读句柄（`sessionPersistence.open(id, 'read')`，每 200ms）跟读 TUI 写入的
+  日志增量，按 seq 顺序 `ctx.emit('session/event', { id }, event)` 到 host 总线——
+  App 客户端那些 follow 流（监听 `session/event`）就能收到实时事件；`turn/start` /
+  `turn/end` 同步 `api-session/status`，`session/title` / `turn/end` 后重发 summary；
+  桥接起点严格对齐客户端 journal 游标（follow 快照的 `cursor + 1`，或释放前
+  `agent.session.seq`），避免漏 seq 触发客户端「session event stream skipped seq」而把会话打成加载失败；
+- **去掉假 interrupted**：给 `sessionQuery` 的 observation reader 打补丁——被 watch 的会话
+  返回观测时截掉 `persistedEventCount` 之后的合成 closers，并把 `cursor` / `projections.asOfSeq`
+  对齐到最后一条已落盘事件（follow 快照的游标正好接上桥接事件的 seq）；
+- **重新挂回列表**：释放后立刻用 host 的冷会话列表重建 summary 发 `api-session/added`
+  （`agentAvailable:false`），客户端 `handleRemoved(false)`，输入框重新可用；
+  `sessionController.list(signal)` 运行时只收 signal、直接返回数组（兼容 `{items}` 形态）；
+  释放后 App 的 watch 态仍可正常输入发送——prompt 撞 `writer-held` 后由 peer 写
+  `handoff.app-request.json` 排队，等 TUI 空闲让出写锁后自动拿到所有权并发送；
+- **App 打开别的 TUI 持有的会话**：patch `webController.follow`，发现该会话写锁被其他进程
+  持有（`lsof session.lock`）也进入 watch；
+- App 端一输入 → `resolveAgent` 拿回写锁 → host 里重新出现 live agent → watch 自动停止，
+  恢复原生 live 路径。
+
+限制：只桥接落盘事件，没有 `assistant-stream` 的逐 token 流式帧（一条 assistant 消息在
+`assistant/message` 落盘时出现）；projections（标题/用量）只在 `turn/end`、`session/title`
+后靠重发 summary 刷新；全是 DSH 内部钩子（`sessionQuery._observations`、`sessionController.agents`、
+`webController.follow`、Cordis 生命周期 effect），DSH 升级可能失效（失效时退回冷读）。
+
+`role: peer` 是同一插件包在 App / 别的 TUI 进程里的另一种模式，它不碰终端：
+
+```
+# profile 的 cordis.patch.yml（ink profile 已加；desktop profile 也加了同一行）
+- insert:
+    - id: dsh-tui-ink-peer
+      name: dsh-tui-ink
+      config:
+        role: peer
+```
+
+当前 DSH 0.3.x 还没有公开的「按会话释放」API，peer 用 Cordis 生命周期 effect
+（`agentLoop.lifecycle(<id>)` / `agentLoop.scope(<id>)`）只 dispose 这一个 agent；
+等公开接口出现后会先走公开接口。
 
 ## 渲染宿主（pi-tui）
 
@@ -130,17 +240,25 @@ DSH_TUI_INK_RENDER=legacy sh dev/run-tui.sh   # 退回手写终端层（对照/�
 
 ## `/` 命令与 `@` 文件补全
 
-输入框里键入 `/` 或 `@` 会在**卡片上方**弹出候选（最多 5 行，选中项高亮）：
+输入框里键入 `/` 或 `@` 会在**输入框上方弹出浮层菜单**（类似 modal，带边框，覆盖正文区底部若干行，
+**不改变正文区布局**，不会因为菜单开关而重新排布/晃动对话内容；最多 5 行，选中项整行高亮，描述弱化显示）：
+
+- **渐进披露**：只敲裸 `/` 时先列常用命令（`/help` `/new` `/resume` `/clear` `/model`，
+  有 preset 时加 `/mode`）；继续输入字母就在**全量命令**（含宿主命令与技能）里过滤。
+- 不可用的命令不出现（例如没启用 agent preset 的 profile 不显示 `/mode`）；`/help` 才是全量分组面板。
 
 ```
- ≫ dsh-tui-ink · master* · ctx 12k/1M 3%
- → help        显示命令
-   model       当前模型
-   resume      恢复历史会话
-   reload      热重载插件
- ╭────────────────────────────────────╮
- │ ❯ /he                              │
- ╰────────────────────────────────────╯
+ ╭─ 命令 ────────────────────────────────────────╮
+ │ → /help       查看命令与快捷键                 │
+ │   /new        新建会话                        │
+ │   /resume     打开/切换会话（只读观察）        │
+ │   /clear      清空转录                        │
+ │   /model      查看当前模型                    │
+ ╰──────────────────────────────────────────────╯
+ master*  ·  deepseek-official/deepseek-flash  ·  dsh-tui-ink
+ ╭───────────────────────────────────────────────────────────────────╮
+ │ ❯ /                                                               │
+ ╰───────────────────────────────────────────────────────────────────╯
 ```
 
 - `/`：补全三来源 —— 本地命令、宿主 `ctx.commands` 注册的命令（需要 live agent）、
@@ -215,14 +333,19 @@ keybind = cmd+a=text:\x01     # 直接发 Ctrl+A，确定性最高
 
 ## 命令
 
-`/help` `/model` `/clear` `/new` `/resume` `/reload` `/orca` `/style` `/aspect` `/fill` `/quit`
+`/help` `/model` `/mode` `/clear` `/new` `/resume` `/yield` `/theme` `/reload` `/orca` `/style` `/aspect` `/fill` `/logs` `/quit`
+
+`/help` 按分组（通用/会话/模式/视图/其它）排成对齐的两列命令面板，按当前宽度自动折行，
+只列出当前 profile 可用的命令。
 
 `/resume` 打开会话选择器（全屏 modal，两个 Tab + 模糊搜索 + 更新时间排序）：
-选中后读历史重放转录，再 `ctx.agents.resume` 接上 agent，之后可以接着聊。
-被别的窗口占用时会自动转成只读观测+排队；`!` 或 `/takeover` 可以强占。
+选中后进入**只读观察**（重放历史 + 跟随增量）；接着输入消息会**自动获取会话所有权**
+（占用者正在跑回合时等它跑完再让出），然后发送。没有 `/takeover` / `!` 强占命令。
 
-`/reload` 触发宿主 HMR 原地重载插件；重载前会把当前会话写进 `$DSH_HOME/tui-ink-reload.json`，
-新实例启动时读到就自动 `/resume`，所以热重载**不丢对话**。
+`/reload` 通过宿主的 `hmr.reconcileProfile()` 原地重载插件；重载前会把当前会话写进
+`$DSH_HOME/tui-ink-reload.json`，新实例启动时读到就自动 `/resume`，所以热重载**不丢对话**。
+恢复期间不显示欢迎卡片、不重播鲸鱼动画、不做历史消息吸顶级联，整个过程基本无缝；
+重载前是写锁持有者的话，新实例恢复会话后会自动重新取回所有权（不再停在「◉ 观测中」）。
 
 `/orca`（别名 `/whale`）随时把虎鲸动画放一遍：5.7 秒、盖住正文，播完自动回到会话；`Esc` 可以打断。
 
@@ -234,7 +357,7 @@ keybind = cmd+a=text:\x01     # 直接发 Ctrl+A，确定性最高
 
 ## 首页鲸鱼
 
-启动时在空白区自动播一次（水印模式，不盖正文）；`/orca` 是手动全屏播放（splash 模式，盖住正文，结束自动恢复）。素材是 dsh 网页版首页那只虎鲸，5.71 秒，137 帧。
+启动时自动播一次欢迎动画；播完后空会话显示欢迎卡片（有内容后不再显示）。`/orca` 是手动全屏播放（splash 模式，盖住正文，结束自动恢复）。素材是 dsh 网页版首页那只虎鲸，5.71 秒，137 帧。
 
 素材是 dsh 自带的 `@deepseek-ai/dsh-client-ui-brand-official/assets/breach-atlas.webp`：
 2304×1296 的图集，12 列 × 12 行排 137 帧，每帧 192×108 格；**R 通道存圆点半径、G 通道存不透明度**，
@@ -279,24 +402,23 @@ npm run whale         # 重新生成并打印几帧预览
 - 只有 `dsh-base` 的 profile 里没有 `ask_user_question` 工具；要让它出现得挂
   `@deepseek-ai/dsh-tool-ask-user`（真实 tui profile 里已有）。
 
-## 热重载（开发期）
+## 热重载
 
-宿主的 `hmr` 服务支持模块级热替换，我们的插件只要被它监听就能原地重载：
+`/reload` 走宿主的 `hmr` 服务：
 
-```sh
-sh dev/run-tui.sh        # 已带 dev/hmr.yml（把本目录加进 hmr 的监听 root）
-# 改完源码保存 → 插件被卸载并重新 apply，终端交还再接管
-/reload                  # 也可以手动触发（等价于碰一下入口文件的 mtime）
-```
+1. 把当前会话 id 写进 `$DSH_HOME/tui-ink-reload.json`（新实例起来会 `/resume` 回来）
+2. 碰一下入口文件 mtime（带 `hmr.root` 监听的启动方式也能感知到）
+3. 直接 `hmr.runExclusive(() => hmr.reconcileProfile())` 让宿主重新组合 profile：
+   它会逐出被改过的模块并重启受影响的插件（包括本插件），**不依赖 dev/hmr.yml 的 root 配置**
 
-实测（真 pty）：改 `app.js` 后抓到 `alt-screen 退出 → 重新进入`，欢迎行的 build 戳从 `11:21` 变成 `11:23`。
+实测（真 pty）：`/reload` → `alt-screen` 退出 → 重新进入 → 新实例自动 `/resume` 回原会话。
+旧实例的写句柄在卸载时 dispose；新实例会等 agent 工厂注册好（最多 15 秒）再 resume。
 
 限制：
 
-- 重载 = 插件重建，**内存里的对话内容会丢失**（session 在磁盘上，但还没接 `/resume`）；
-- 正在跑的回合会被取消（agent handle 被 dispose）；
+- 重载 = 插件重建，正在跑的回合会被取消（agent handle 被 dispose）；
 - 屏幕会闪一下（还终端 → 重新进 alt screen）；
-- 只在开发启动（带 `hmr.yml`）时生效，生产安装不需要。
+- 依赖宿主 0.3 的 `hmr.reconcileProfile()`；没有 hmr 服务时只提示、不重载。
 
 ## 结构
 
@@ -304,14 +426,41 @@ sh dev/run-tui.sh        # 已带 dev/hmr.yml（把本目录加进 hmr 的监听
 index.js          插件契约：name / inject / apply + effect disposer
 src/term.js       终端持有：alt screen、raw mode、按键解析、还原
 src/text.js       宽度/折行/配色（CJK 双宽）
-src/app.js        状态机：事件 → 条目、按键 → 调用、渲染、弹窗
+src/theme.js      语义色 token 与三套主题（dark / light / high-contrast）
+src/user-message.js  用户消息组件（背景块 + padding + 加粗正文）
+src/affix-prompt.js   affix-prompt 剥落式吸顶状态机（纯函数）
+src/markdown.js   模型回复的 Markdown 渲染
+src/app.js        状态机：事件 → 条目、按键 → 调用、渲染、弹窗；所有权/观测/排队
+src/handoff.js    会话交接的文件协议（request / ack JSON）
+src/peer.js       peer 角色：响应让出请求 + 代 App 跟读会话日志（watch 桥）
 src/whale.js      鲸鱼播放器：按时间轴取帧（137 帧 / 24fps）
+docs/ownership.md 核心模型：所有权 · 观测 · 排队（设计方案）
 cordis.patch.yml  作为 bundle 安装时用的补丁（name 写包名）
 dev/patch.yml     实验场 profile 的覆盖层（绝对路径，不改 profile）
 dev/overlay-tui.yml  真实 tui profile 的覆盖层（顺便关掉 dsh-tui 行）
 dev/preview.mjs   无 TTY 预览 / 渲染回归
 dev/run-tui.sh    一键启动
 ```
+
+## 用户消息卡片 + affix 吸顶
+
+转录里的用户输入走独立组件 `src/user-message.js` 的 `renderUserMessage(text, width)`：
+**无边框、带背景色**的块（不带「你」标签），**整行铺满**（不缩进、右边不留白），
+内部左右 2 格 padding、上下各 1 行背景空白 padding，正文加粗；按终端宽度自动折行
+（空白行保留、CJK 双宽正确）。转录层（`bodyLayout`）还在组件上下各加 1 行空白 margin。
+
+吸顶行为对照 pi-affix-prompt（`src/affix-prompt.js` 是它的纯函数状态机，App 渲染时用）：
+
+- **剥落吸顶**：用户消息顶部触到视口上沿后，滚出的部分 1:1「剥落」进顶部的吸顶条；
+  完全滚出后吸顶条显示完整消息
+- **前进接管**：下一条用户消息触顶即接管，切换时同帧补偿 scrollTop，内容位置不跳
+- **后退交回**：滚回上一条（带 takeoverDrop 迟滞，防边界振荡）
+- **冷启动锚定**：切会话 / `/reload` 恢复 / `/resume` 后首次派生直接锚定到最后一条
+  `start ≤ scrollTop` 的用户消息（`anchorAffixActive`），不会从第一条开始逐帧推进、
+  把历史用户消息在顶部挨个闪一遍
+- **怪物 prompt**：吸顶条最多占 `bodyRows − 2` 行，保证下面始终有 ≥2 行正文
+- 滚动坐标是绝对 scrollTop（`this.scrollTop`）+ `followBottom` 贴底跟随；
+  PgUp/PgDn/滚轮/↑↓ 都走 `scrollBy(delta)`，Esc 回到底部
 
 ## Markdown 渲染
 

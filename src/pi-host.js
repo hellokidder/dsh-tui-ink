@@ -8,6 +8,7 @@
 import { CURSOR_MARKER, Editor, ProcessTerminal, TuiAltScreen } from '@earendil-works/pi-tui'
 import { DshAutocompleteProvider } from './autocomplete.js'
 import { charWidth } from './text.js'
+import * as th from './theme.js'
 
 /** 在可见单元格 col 处插入 pi-tui 的光标标记（它负责定位硬件光标）。 */
 function insertMarker(line, col) {
@@ -52,10 +53,18 @@ export class PiHost {
   start() {
     const app = this.app
     // 输入框交给 pi-tui 的 Editor（多行、软换行、历史、undo、粘贴都在里面）
-    const identity = (text) => text
     this.editor = new Editor(
       this.tui,
-      { borderColor: (text) => `\x1b[2m${text}\x1b[0m`, selectList: { selectedText: identity, description: identity, scrollInfo: identity, noMatch: identity } },
+      {
+        borderColor: (text) => th.border(text),
+        // `/` 命令菜单：选中行整行高亮，描述弱化，滚动提示/无匹配也用主题色
+        selectList: {
+          selectedText: (text) => th.selected(text),
+          description: (text) => th.faint(text),
+          scrollInfo: (text) => th.faint(text),
+          noMatch: (text) => th.muted(text),
+        },
+      },
       { paddingX: 0 },
     )
     this.editor.setAutocompleteProvider(new DshAutocompleteProvider(app))
