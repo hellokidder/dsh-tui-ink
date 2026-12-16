@@ -1,10 +1,15 @@
 # 开发用：让宿主 HMR 监听本插件目录，改源码即热重载插件。
 # 需要和 dev/overlay-tui.yml 或 dev/patch.yml 一起用；启动脚本会把
 # DSH_TUI_INK_ROOT 设成仓库根目录，直接手动启动时退回当前目录。
+#
+# 注意 base 必须设成仓库根目录：hmr 用 baseDir 计算 ignored 的相对路径，
+# 不设 base 时 ignored 匹配不上，会递归监听 .lab/home 里的 dsh-tui-ink
+# 自引用软链（整个仓库 × 无限层），chokidar 关闭 fs.watch 时卡死。
 - id: hmr
   config:
+    base: !!js process.env.DSH_TUI_INK_ROOT ?? process.cwd()
     root:
-      - !!js process.env.DSH_TUI_INK_ROOT ?? process.cwd()
+      - .
     ignored:
       - '**/node_modules/**'
       - '**/.lab/**'
