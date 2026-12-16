@@ -40,7 +40,25 @@ export function captureConsole(home) {
       }
     }
   }
+  // 宿主/插件也可能绕开 console 直接写 process.stderr（例如 dsh-app-boot 的
+  // 「dsh: warning: ... did not activate」只在启动审计时打一次，落在全屏界面上
+  // 会把输入框顶花）。TUI 运行期间同样收进日志；退出/热重载时恢复真实 stderr。
+  const originalStderr = process.stderr.write
+  process.stderr.write = (chunk, encoding, callback) => {
+    const cb = typeof encoding === 'function' ? encoding : callback
+    try {
+      const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+        if (line !== '') appendFileSync(file, `${new Date().toISOString()} [stderr] ${line}\n`)
+      }
+    } catch {
+      // 日志写不进去不能影响 TUI
+    }
+    if (typeof cb === 'function') cb()
+    return true
+  }
   return () => {
     for (const level of LEVELS) console[level] = original[level]
+    process.stderr.write = originalStderr
   }
 }
