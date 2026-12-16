@@ -4,12 +4,14 @@
 # 否则两个 UI 会同时往 stdout 写、同时抢 raw mode。
 # 第二段把我们的插件插进去。
 #
-#   dsh --profile tui --patch $PWD/dev/overlay-tui.yml
+#   sh dev/run-tui.sh
 #
+# 相对插件路径由 dsh 按「补丁文件所在目录」解析（../index.js → 仓库根目录的
+# index.js），所以仓库放在哪台机器、哪个目录都不用改这个文件。
 # 注意 profile 本身没有被改：关行只发生在这条命令行里。
 - id: dsh-tui
   disabled: true
 
 - insert:
     - id: dsh-tui-ink
-      name: /Users/edy/Documents/Kidder/BlackHole/dsh-tui-ink/index.js
+      name: ../index.js

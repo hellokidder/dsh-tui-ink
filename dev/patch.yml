@@ -1,8 +1,8 @@
 # 开发用覆盖层（实验场 profile 用）：只 insert，不改任何已有行。
 #
-#   DSH_HOME=$PWD/.lab/home dsh --profile ink --patch $PWD/dev/patch.yml
+#   sh dev/run-lab.sh
 #
 # 真正装成 bundle 时就换成 cordis.patch.yml（name 写包名）。
 - insert:
     - id: dsh-tui-ink
-      name: /Users/edy/Documents/Kidder/BlackHole/dsh-tui-ink/index.js
+      name: ../index.js

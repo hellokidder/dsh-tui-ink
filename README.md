@@ -12,14 +12,28 @@
 用你真实的 `tui` profile（关掉 dsh-tui-pi，换成这个 UI；profile 本身不会被改）：
 
 ```sh
-sh dev/run-tui.sh
+sh dev/run-tui.sh        # 或 npm start
 ```
 
-等价于：
+脚本会从自身位置解析仓库根目录，补丁里的插件路径写的是相对 `dev/` 的 `../index.js`
+（dsh 按补丁文件所在目录解析），HMR 根目录由 `DSH_TUI_INK_ROOT` 传给配置——仓库挪到哪台
+机器、哪个目录都不需要改文件。等价于在仓库根目录执行：
 
 ```sh
-dsh --profile tui --patch "$PWD/dev/overlay-tui.yml"
+DSH_TUI_INK_ROOT="$PWD" dsh --profile tui \
+  --patch "$PWD/dev/overlay-tui.yml" \
+  --patch "$PWD/dev/hmr.yml"
 ```
+
+如果当前环境不能写 `$DSH_HOME`（例如沙箱里跑，或不想动真实的 `~/.dsh`），用隔离实验场：
+
+```sh
+npm run start:lab        # 等价于 sh dev/run-lab.sh
+```
+
+它把 `DSH_HOME` 指到 `.lab/home`，首次运行自动初始化只挂 `@deepseek-ai/dsh-base` 的
+`ink` profile，再接上 `dev/patch.yml` + `dev/hmr.yml`；凭据从环境变量（如
+`DEEPSEEK_API_KEY`）提供，不读取 `~/.dsh`。想换实验场 home 可设 `DSH_INK_LAB_HOME`。
 
 想无 TTY、不花 token 地看界面长什么样：
 
@@ -436,10 +450,12 @@ src/peer.js       peer 角色：响应让出请求 + 代 App 跟读会话日志�
 src/whale.js      鲸鱼播放器：按时间轴取帧（137 帧 / 24fps）
 docs/ownership.md 核心模型：所有权 · 观测 · 排队（设计方案）
 cordis.patch.yml  作为 bundle 安装时用的补丁（name 写包名）
-dev/patch.yml     实验场 profile 的覆盖层（绝对路径，不改 profile）
+dev/patch.yml     实验场 profile 的覆盖层（相对路径，不改 profile）
 dev/overlay-tui.yml  真实 tui profile 的覆盖层（顺便关掉 dsh-tui 行）
+dev/hmr.yml       开发用 HMR 覆盖层（监听 DSH_TUI_INK_ROOT）
 dev/preview.mjs   无 TTY 预览 / 渲染回归
-dev/run-tui.sh    一键启动
+dev/run-tui.sh    一键启动（真实 tui profile）
+dev/run-lab.sh    隔离实验场启动（.lab/home 下的 ink profile）
 ```
 
 ## 用户消息卡片 + affix 吸顶
