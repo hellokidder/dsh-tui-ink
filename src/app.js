@@ -9,8 +9,8 @@ import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui'
 import { resolveFd } from './autocomplete.js'
 import { ackPath, appAckPath, appRequestPath, readJson, removeFile, requestPath, writeJson } from './handoff.js'
 import { KeyParser, Terminal } from './term.js'
-import { renderMarkdown } from './markdown.js'
-import { renderUserMessage } from './user-message.js'
+import { buildBodyLayout, renderedMarkdownThrottled, toolRowLine } from './render/body-layout.js'
+import { handlesAgentInteractiveRequest } from './session/interactive-request.js'
 import { anchorAffixActive, deriveAffixTarget } from './affix-prompt.js'
 import * as th from './theme.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
@@ -235,6 +235,7 @@ export class InkApp {
     loadThemePreference(this.dshHome())
     loadSpinnerPreference(this.dshHome())
     this.entries = []
+    this.bodyLayoutSliceCache = new WeakMap()
     this.input = ''
     this.cursor = 0
     this.status = 'idle'
@@ -1159,7 +1160,7 @@ export class InkApp {
   // ── 交互接缝：审批与提问 ────────────────────────────────────────────────
 
   onApproval(request, next) {
-    if (request.agent === undefined || String(request.agent.session?.id) !== String(this.sessionId)) {
+    if (!handlesAgentInteractiveRequest(this, request)) {
       return next()
     }
     return new Promise((resolve) => {
@@ -1180,7 +1181,7 @@ export class InkApp {
   }
 
   onQuestion(request, next) {
-    if (request.agent === undefined || String(request.agent.session?.id) !== String(this.sessionId)) {
+    if (!handlesAgentInteractiveRequest(this, request)) {
       return next()
     }
     return new Promise((resolve) => {
@@ -2962,15 +2963,6 @@ export class InkApp {
     }
   }
 
-  /** 渲染（并缓存）一条 assistant 消息的 Markdown：流式时每帧文本都变，只在变化时重解析。 */
-  renderedMarkdown(entry, width) {
-    if (entry.markdownCache !== undefined && entry.markdownCache.text === entry.text && entry.markdownCache.width === width) {
-      return entry.markdownCache.lines
-    }
-    const lines = renderMarkdown(entry.text, width)
-    entry.markdownCache = { text: entry.text, width, lines }
-    return lines
-  }
 
   /** 当前会话的工作目录：优先用会话记录的 cwd，还没建会话时用进程 cwd。 */
   currentCwd() {
@@ -3352,75 +3344,21 @@ export class InkApp {
 
   /** 转录正文 + 每条用户消息占用的行区间（吸顶用）。 */
   bodyLayout(cols) {
-    const width = Math.max(4, cols - 3)
-    const out = []
-    const userSpans = []
-    const turnHits = []
-    for (const entry of this.entries) {
-      if (entry.kind === 'user') {
-        // 用户消息走独立组件：整行铺满（不缩进、不留右边距），上下各留一行空白当 margin
-        const startLine = out.length
-        out.push('')
-        for (const line of renderUserMessage(entry.text, cols)) out.push(line)
-        out.push('')
-        userSpans.push({ start: startLine, end: out.length })
-        continue
-      }
-      if (entry.kind === 'panel') {
-        out.push(` ${truncateAnsi(entry.text, Math.max(4, cols - 1))}`)
-        continue
-      }
-      if (entry.kind === 'process-group') {
-        const { lines, click } = this.turnProcessLines(entry, cols)
-        const baseIndex = out.length
-        for (const line of lines) out.push(truncateAnsi(line, cols))
-        if (click !== null) turnHits.push({ index: baseIndex + click, state: entry._state })
-        continue
-      }
-      if (entry.kind === 'tool' || entry.kind === 'tool-done') {
-        out.push(this.toolRow(entry, cols))
-        continue
-      }
-      if (entry.kind === 'error' || entry.kind === 'info') {
-        const prefix = entry.kind === 'error' ? ` ${th.err('✗')} ` : ` ${th.faint('·')} `
-        const wrapped = wrapText(entry.text, width)
-        for (let i = 0; i < wrapped.length; i++) {
-          const line = entry.kind === 'error' ? th.err(wrapped[i]) : th.muted(wrapped[i])
-          out.push(`${i === 0 ? prefix : '   '}${line}`)
-        }
-        continue
-      }
-      if (entry.kind === 'assistant' && entry.markdown) {
-        for (const line of this.renderedMarkdown(entry, width)) out.push(`   ${line}`)
-        continue
-      }
-      const wrapped = wrapText(entry.text, width)
-      for (let i = 0; i < wrapped.length; i++) {
-        out.push(`${i === 0 ? '   ' : '   '}${wrapped[i]}`)
-      }
-    }
-    return { lines: out, userSpans, turnHits }
+    return buildBodyLayout(
+      this.entries,
+      cols,
+      {
+        turnProcessLines: (entry, c) => this.turnProcessLines(entry, c),
+        toolRow: (entry, c) => this.toolRow(entry, c),
+        spinnerFrame: this.spinnerFrame,
+      },
+      this.bodyLayoutSliceCache,
+    )
   }
 
   /** 一条工具调用行：状态图标 + 工具名 + 参数 + 耗时（/错误摘要）。 */
   toolRow(entry, cols) {
-    const status = entry.toolStatus ?? (entry.kind === 'tool' ? 'running' : 'done')
-    const icon =
-      status === 'running'
-        ? th.warn(spinnerChar(this.spinnerFrame))
-        : status === 'failed'
-          ? th.err('✗')
-          : th.ok('✓')
-    const name = entry.toolName !== undefined ? th.accentBold(entry.toolName) : ''
-    const args = entry.toolArgs !== undefined ? entry.toolArgs : String(entry.text ?? '')
-    const duration =
-      Number.isFinite(entry.duration) && entry.duration >= 0 ? ` ${th.faint(formatDuration(entry.duration))}` : ''
-    const head = name === '' ? ` ${icon} ` : ` ${icon} ${name} `
-    const tail = entry.toolStatus === 'failed' && typeof entry.toolError === 'string' && entry.toolError !== ''
-      ? ` ${th.err(entry.toolError)}`
-      : ''
-    const room = Math.max(4, cols - visibleWidth(head) - visibleWidth(duration) - visibleWidth(tail) - 1)
-    return `${head}${th.muted(truncateText(args, room))}${duration}${tail}`
+    return toolRowLine(entry, cols, th.warn(spinnerChar(this.spinnerFrame)))
   }
 
   bodyLines(cols) {
