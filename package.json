@@ -21,10 +21,11 @@
     "whale": "node dev/extract-whale.mjs --sample",
     "rasterize": "node dev/rasterize-whale.mjs",
     "whale:image": "node dev/whale-image-demo.mjs",
-    "md": "node dev/md-demo.mjs"
+    "md": "node dev/md-demo.mjs",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
-    "@earendil-works/pi-tui": "1.8.0",
-    "marked": "^18.4.1"
+    "@earendil-works/pi-tui": "1.11.0",
+    "marked": "^18.4.2"
   }
 }
