@@ -127,6 +127,11 @@ const SPINNER_STYLES = {
 }
 let spinnerStyleName = 'braille'
 let SPINNER = SPINNER_STYLES.braille.frames
+/** 设为 1 时运行中 loading 用静态「…」，不播帧动画。 */
+const REDUCE_MOTION = process.env.DSH_TUI_INK_REDUCE_MOTION === '1'
+function spinnerChar(frame = 0) {
+  return REDUCE_MOTION ? '…' : SPINNER[frame % SPINNER.length]
+}
 
 /** ── 思考过程（step process）摘要：分类/文案对齐 DSH App 的 message.stepProcess 口径 ── */
 const PROCESS_TOOL_CATEGORY = {
@@ -2521,7 +2526,14 @@ export class InkApp {
   }
 
   trimEntries() {
-    if (this.entries.length > MAX_ENTRIES) this.entries.splice(0, this.entries.length - MAX_ENTRIES)
+    const overflow = this.entries.length - MAX_ENTRIES
+    if (overflow <= 0) return
+    this.entries.splice(0, overflow)
+    this.setFooterNotice(
+      `已省略较早的 ${overflow} 条消息（内存上限 ${MAX_ENTRIES}）`,
+      'warn',
+      12000,
+    )
   }
 
   /**
@@ -2710,7 +2722,7 @@ export class InkApp {
     const parts = [th.chip(this.presetLabel(), 'accent'), th.chip(this.permissionLabel(), permTone)]
     if (this.planActive) parts.push(th.chip('计划模式', 'warn'))
     const suffix = ` ${th.faint('·')} ${parts.join(' ')}`
-    const spin = this.status === 'running' ? ` ${th.warn(SPINNER[this.spinnerFrame % SPINNER.length])}` : ''
+    const spin = this.status === 'running' ? ` ${th.warn(spinnerChar(this.spinnerFrame))}` : ''
     const room = Math.max(8, cols - visibleWidth(suffix) - visibleWidth(spin) - 3)
     return ` ${th.title(truncateText(title, room))}${suffix}${spin}`
   }
@@ -3316,7 +3328,7 @@ export class InkApp {
       return { lines: out, click }
     }
     // 运行中：最新一组显示「正在…」标题 + 封顶的最近过程行；之前的组只留一行摘要
-    const spinner = SPINNER[this.spinnerFrame % SPINNER.length]
+    const spinner = spinnerChar(this.spinnerFrame)
     if (state.open) {
       if (group === lastGroup) {
         push(` ${th.warn(spinner)} ${th.muted(this.groupLiveText(group))}`, true)
@@ -3395,7 +3407,7 @@ export class InkApp {
     const status = entry.toolStatus ?? (entry.kind === 'tool' ? 'running' : 'done')
     const icon =
       status === 'running'
-        ? th.warn(SPINNER[this.spinnerFrame % SPINNER.length])
+        ? th.warn(spinnerChar(this.spinnerFrame))
         : status === 'failed'
           ? th.err('✗')
           : th.ok('✓')
