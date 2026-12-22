@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { appendFileSync, statSync, utimesSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { isKeyRelease, matchesKey } from '@earendil-works/pi-tui'
+import { isKeyRelease, matchesKey, setCellDimensions } from '@earendil-works/pi-tui'
 import { resolveFd } from './autocomplete.js'
 import { ackPath, appAckPath, appRequestPath, readJson, removeFile, requestPath, writeJson } from './handoff.js'
 import { KeyParser, Terminal } from './term.js'
@@ -13,7 +13,13 @@ import { buildBodyLayout, renderedMarkdownThrottled, toolRowLine } from './rende
 import { handlesAgentInteractiveRequest } from './session/interactive-request.js'
 import { anchorAffixActive, deriveAffixTarget } from './affix-prompt.js'
 import * as th from './theme.js'
+import { buildWhaleBitmapPlacement, whaleBitmapSupported } from './whale-bitmap.js'
 import { DEFAULT_CELL_ASPECT, FILLS, WhalePlayer, fitWhale } from './whale.js'
+
+/** @typedef {import('./types.js').DshHostContext} DshHostContext */
+/** @typedef {import('./types.js').SessionEvent} SessionEvent */
+
+const LOCK_OWNER_TTL_MS = Number(process.env.DSH_TUI_INK_LOCK_PROBE_TTL_MS) || 2500
 import {
   bold,
   cyan,
@@ -227,6 +233,7 @@ function saveSpinnerPreference(home, name) {
  * 它不拥有 agent 生命周期（ctx.agents 拥有），也不拥有会话（session 拥有）。
  */
 export class InkApp {
+  /** @param {DshHostContext} ctx */
   constructor(ctx, config, options = {}) {
     this.ctx = ctx
     this.config = config ?? {}
@@ -313,6 +320,8 @@ export class InkApp {
     this.aspectSource = this.aspectLocked ? 'env' : 'default'
     const envFill = process.env.DSH_TUI_INK_WHALE_FILL
     this.whaleFill = FILLS.includes(envFill) ? envFill : 'braille'
+    this.whaleBitmapCache = { index: -1, cols: 0, bodyRows: 0, placement: null }
+    this.lockOwnerProbeCache = null
     // 测试缝：无 TTY 时可注入一个假的 Terminal（见 dev/preview.mjs）
     this.term =
       options.term ??
@@ -774,6 +783,7 @@ export class InkApp {
           }
           this.whaleFill = argument
           this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
+          this.whaleBitmapCache = { index: -1, cols: 0, bodyRows: 0, placement: null }
         }
         this.push('info', `当前填充：${this.whaleFill}（可选：${FILLS.join(' / ')}；/fill quad 这样切换）`)
         break
@@ -785,6 +795,7 @@ export class InkApp {
           this.aspectSource = 'manual'
           this.cellAspect = Math.min(4, Math.max(1.2, value))
           this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
+          this.whaleBitmapCache = { index: -1, cols: 0, bodyRows: 0, placement: null }
         }
         const source = { auto: '自动测量', env: '环境变量', manual: '手动设定', default: '默认值' }[this.aspectSource] ?? this.aspectSource
         this.push('info', `字符格高宽比 ${this.cellAspect}（来源：${source}；下面这个方块看上去应该是正方形，不对就 /aspect 2.4 这样调）`)
@@ -986,7 +997,10 @@ export class InkApp {
     this.requestRender()
   }
 
-  /** 把一条历史事件画进转录（只处理用户可见的那几类）。 */
+  /**
+   * 把一条历史事件画进转录（只处理用户可见的那几类）。
+   * @param {SessionEvent} event
+   */
   replayEvent(event) {
     const data = event.data
     if (data === undefined) return
@@ -1275,6 +1289,7 @@ export class InkApp {
     if (this.pickerTimer !== undefined && this.pickerTimer !== null) clearInterval(this.pickerTimer)
     this.pickerTimer = null
     this.picker = null
+    this.lockOwnerProbeCache = null
   }
 
   async openPicker() {
@@ -1311,36 +1326,32 @@ export class InkApp {
     void this.refreshPickerOwners()
   }
 
-  /** 探测当前页会话的写锁占用者：本机 / App / 其它 TUI / 空闲。 */
-  async refreshPickerOwners() {
-    const picker = this.picker
-    if (picker === null || picker.loading === true) return
-    const items = this.pickerItems()
-    const start = picker.renderStart ?? 0
-    const visible = picker.renderVisible ?? 10
-    const slice = items.slice(start, start + visible)
-    const paths = slice.map((item) => picker.lockPaths?.get(item.id)).filter((path) => path !== undefined)
+  /** 批量 lsof 当前可见页的 session.lock；结果按路径集缓存，减少 2.5s 轮询外的重复探测。 */
+  async probeVisibleLockOwners(paths) {
     const owners = new Map()
-    if (paths.length > 0) {
-      try {
-        const output = await new Promise((resolve, reject) => {
-          execFile('lsof', ['-F', 'pfn', '--', ...paths], { encoding: 'utf8' }, (error, stdout) => {
-            if (error && stdout === '') reject(error)
-            else resolve(stdout)
-          })
+    if (paths.length === 0) return owners
+    try {
+      const output = await new Promise((resolve, reject) => {
+        execFile('lsof', ['-F', 'pfn', '--', ...paths], { encoding: 'utf8' }, (error, stdout) => {
+          if (error && stdout === '') reject(error)
+          else resolve(stdout)
         })
-        let pid = null
-        for (const line of String(output).split('\n')) {
-          if (line.startsWith('p')) pid = Number.parseInt(line.slice(1), 10)
-          else if (line.startsWith('n') && pid !== null) {
-            const match = line.match(/(session-[^/]+)\/session\.lock$/)
-            if (match !== null) owners.set(match[1], pid)
-          }
+      })
+      let pid = null
+      for (const line of String(output).split('\n')) {
+        if (line.startsWith('p')) pid = Number.parseInt(line.slice(1), 10)
+        else if (line.startsWith('n') && pid !== null) {
+          const match = line.match(/(session-[^/]+)\/session\.lock$/)
+          if (match !== null) owners.set(match[1], pid)
         }
-      } catch {
-        // lsof 不可用时只显示空闲/运行状态
       }
+    } catch {
+      // lsof 不可用时只显示空闲/运行状态
     }
+    return owners
+  }
+
+  async probeOwnerKinds(owners) {
     const kinds = new Map()
     for (const pid of new Set(owners.values())) {
       if (pid === process.pid) continue
@@ -1352,6 +1363,31 @@ export class InkApp {
       } catch {
         kinds.set(pid, 'other')
       }
+    }
+    return kinds
+  }
+
+  /** 探测当前页会话的写锁占用者：本机 / App / 其它 TUI / 空闲。 */
+  async refreshPickerOwners() {
+    const picker = this.picker
+    if (picker === null || picker.loading === true) return
+    const items = this.pickerItems()
+    const start = picker.renderStart ?? 0
+    const visible = picker.renderVisible ?? 10
+    const slice = items.slice(start, start + visible)
+    const paths = slice.map((item) => picker.lockPaths?.get(item.id)).filter((path) => path !== undefined)
+    const pathsKey = paths.slice().sort().join('\0')
+    const now = Date.now()
+    let owners
+    let kinds
+    const cached = this.lockOwnerProbeCache
+    if (cached !== null && cached.pathsKey === pathsKey && cached.expiresAt > now) {
+      owners = cached.owners
+      kinds = cached.kinds
+    } else {
+      owners = await this.probeVisibleLockOwners(paths)
+      kinds = await this.probeOwnerKinds(owners)
+      this.lockOwnerProbeCache = { pathsKey, owners, kinds, expiresAt: now + LOCK_OWNER_TTL_MS }
     }
     if (this.picker !== picker) return
     picker.owners = owners
@@ -2940,15 +2976,56 @@ export class InkApp {
     if (!Number.isFinite(aspect) || aspect < 1.2 || aspect > 4) return
     this.cellAspect = Math.round(aspect * 100) / 100
     this.aspectSource = 'auto'
+    if (kind === 6) setCellDimensions({ widthPx: width, heightPx: height })
+    else if (kind === 4) {
+      const { cols, rows } = this.term.size()
+      if (cols > 0 && rows > 0) {
+        setCellDimensions({ widthPx: Math.round(width / cols), heightPx: Math.round(height / rows) })
+      }
+    }
     this.whale.cache = { index: -1, cols: 0, rows: 0, lines: [] }
+    this.whaleBitmapCache = { index: -1, cols: 0, bodyRows: 0, placement: null }
     // 尺寸一变，正在播的帧会跳一下；从头再播一次就看不出来
     if (this.whale.active) this.whale.play()
     this.requestRender()
   }
 
+  whaleBitmapEnabled() {
+    if (process.env.DSH_TUI_INK_WHALE_BITMAP === '0') return false
+    return this.host?.kind === 'pi' && whaleBitmapSupported()
+  }
+
   /** 把当前帧按可用空间等比缩放后贴到空白行上：有内容的地方不覆盖，效果是背景水印。 */
   paintWhale(window, bodyRows, cols) {
     if (!this.whale.active) return
+    if (this.whaleBitmapEnabled()) {
+      const index = this.whale.index()
+      if (index < 0) return
+      const cache = this.whaleBitmapCache
+      let placement = cache.placement
+      if (cache.index !== index || cache.cols !== cols || cache.bodyRows !== bodyRows) {
+        placement = buildWhaleBitmapPlacement(index, cols, bodyRows)
+        this.whaleBitmapCache = { index, cols, bodyRows, placement }
+      }
+      if (placement === null) {
+        this.paintWhaleBraille(window, bodyRows, cols)
+        return
+      }
+      const top = Math.max(0, Math.floor((bodyRows - placement.rows) / 2))
+      const left = Math.max(0, Math.floor((cols - placement.columns) / 2))
+      for (let i = 0; i < placement.lines.length; i++) {
+        const row = top + i
+        if (row < 0 || row >= bodyRows) continue
+        if (window[row] !== '' && !this.whaleSplash) continue
+        const line = placement.lines[i]
+        window[row] = i === 0 ? ' '.repeat(left) + line : ' '.repeat(left)
+      }
+      return
+    }
+    this.paintWhaleBraille(window, bodyRows, cols)
+  }
+
+  paintWhaleBraille(window, bodyRows, cols) {
     const size = fitWhale(cols, bodyRows, this.cellAspect)
     if (size === null) return
     const art = this.whale.lines(size.cols, size.rows, this.whaleFill)
