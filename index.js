@@ -3,6 +3,8 @@ import { captureConsole } from './src/console-capture.js'
 import { PiHost } from './src/pi-host.js'
 import { applyPeer } from './src/peer.js'
 
+/** @typedef {import('./src/types.js').DshHostContext} DshHostContext */
+
 /**
  * dsh-tui-ink —— 一个长在 dsh 插件树里的终端 UI。
  *
@@ -16,6 +18,7 @@ export const name = 'dsh-tui-ink'
 /** inject 是激活闸门：等 agents 就绪后才 apply，否则拿不到 ctx.agents。 */
 export const inject = ['profileContext', 'agents']
 
+/** @param {DshHostContext} ctx */
 export function apply(ctx, config) {
   // role: peer —— 跑在桌面 App 的 host 里，只参与交接握手，不接管终端
   if (config?.role === 'peer') {

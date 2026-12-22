@@ -69,3 +69,44 @@ export function removeFile(path) {
     // 已经不存在
   }
 }
+
+/** @typedef {'ui'|'app'} HandoffRequestFrom */
+/** @typedef {'ui'|'peer'|'tui'} HandoffAckBy */
+/** @typedef {'released'|'needs-ui'|'waiting'} HandoffAckStatus */
+
+/**
+ * @typedef {Object} HandoffRequest
+ * @property {HandoffRequestFrom} from
+ * @property {number} pid
+ * @property {number} at
+ */
+
+/**
+ * @typedef {Object} HandoffAck
+ * @property {HandoffAckBy} by
+ * @property {HandoffAckStatus} status
+ * @property {number} at
+ */
+
+const REQUEST_FROM = new Set(['ui', 'app'])
+const ACK_BY = new Set(['ui', 'peer', 'tui'])
+const ACK_STATUS = new Set(['released', 'needs-ui', 'waiting'])
+
+/** @param {unknown} value */
+export function isHandoffRequest(value) {
+  if (value === null || typeof value !== 'object') return false
+  const record = /** @type {Record<string, unknown>} */ (value)
+  return (
+    REQUEST_FROM.has(record.from) &&
+    Number.isInteger(record.pid) &&
+    Number(record.pid) > 0 &&
+    Number.isFinite(record.at)
+  )
+}
+
+/** @param {unknown} value */
+export function isHandoffAck(value) {
+  if (value === null || typeof value !== 'object') return false
+  const record = /** @type {Record<string, unknown>} */ (value)
+  return ACK_BY.has(record.by) && ACK_STATUS.has(record.status) && Number.isFinite(record.at)
+}

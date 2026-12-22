@@ -139,8 +139,9 @@ node dev/fills.mjs 48 72 20     # 帧号 列数 行数
 - `Tab` 或搜索框为空时的 `←`/`→` 切换两个 Tab；
 - 字母进搜索框（标题/目录/id 模糊匹配），`Backspace` 删除，`Esc` 关闭；
 - 状态列显示**写锁占用者**：`本机`（这个 TUI）/ `App`（桌面端）/ `TUI`（另一个终端）/
-  `空闲`（没人持有），被占用且正在跑回合时显示 `▶` 前缀；探测方式是用 `lsof` 查
-  `<会话>/session.lock` 的持有进程，再按 tty 区分 App 与 TUI，2.5 秒刷新一次；
+  `空闲`（没人持有），被占用且正在跑回合时显示 `▶` 前缀；在装了 `lsof` 的 Linux/macOS 上
+  用 `lsof` 查 `<会话>/session.lock` 的持有进程，再按 tty 区分 App 与 TUI（**软依赖**：
+  没有 `lsof` 时仍可列出会话，只是占用者列显示为空闲）；可见页结果带 TTL 缓存，2.5 秒轮询一次；
 - 每行时间列是**上次更新时间**（会话日志的 mtime）：`刚刚` / `12m` / `3h` / `2d`，
   超过一周显示 `MM-DD HH:mm`，列表按更新时间倒序排列；
 - 列表加载是异步的（先显示"加载中…"），标题优先读 `session_projcache`，
@@ -414,7 +415,7 @@ npm run whale         # 重新生成并打印几帧预览
 - **会话**：`/resume` 可列出并只读观察本机 `DSH_HOME` 下的历史会话；写操作需先接管所有权。`/reload` 热重载后会自动 resume 标记里的会话。
 - **子代理审批**：只读观察时对非当前 session id 仍 `next()` 透传；**已接管所有权且 agent 存活**时，子代理 session 上的审批/提问也会在父会话 TUI 弹窗（无单独子会话 UI）。
 - **性能**：转录走增量 `bodyLayout`（按条目缓存 layout slice，Markdown 流式节流到 ~100ms）；超长会话在内存中按 `MAX_ENTRIES`（3000）裁掉最旧条目，底栏会短暂提示省略数量。
-- **环境**：会话列表依赖 `lsof` 读锁（缺失时只是少显示持有者）；App **peer** 模式与 DSH 0.3.x 内部 API 耦合，升级宿主需回归。
+- **环境**：会话列表可选依赖 `lsof` 读锁（缺失时占用者列显示为空闲；`DSH_TUI_INK_LOCK_PROBE_TTL_MS` 可调缓存）；App **peer** 模式与 DSH 0.3.x 内部 API 耦合，升级宿主需回归。
 - 只有 `dsh-base` 的 profile 里没有 `ask_user_question` 工具；要让它出现得挂
   `@deepseek-ai/dsh-tool-ask-user`（真实 tui profile 里已有）。
 
@@ -450,6 +451,8 @@ src/app.js        状态机：事件 → 条目、按键 → 调用、渲染、�
 src/handoff.js    会话交接的文件协议（request / ack JSON）
 src/peer.js       peer 角色：响应让出请求 + 代 App 跟读会话日志（watch 桥）
 src/whale.js      鲸鱼播放器：按时间轴取帧（137 帧 / 24fps）
+src/whale-bitmap.js  位图鲸鱼：whale.frames.png.gz + pi-tui renderImage
+src/types.js      JSDoc：宿主 ctx / 会话事件 / 渲染帧
 docs/ownership.md 核心模型：所有权 · 观测 · 排队（设计方案）
 cordis.patch.yml  作为 bundle 安装时用的补丁（name 写包名）
 dev/patch.yml     实验场 profile 的覆盖层（相对路径，不改 profile）
@@ -508,4 +511,5 @@ npm run whale:image   # 只验证编码：能力检测 + renderImage + 删除序
 实测（cell 8×18）：100×25 个字符格，单帧 13–25KB base64，序列形如
 `\x1b_Ga=T,f=100,q=2,C=1,i=4224,c=100,r=25,…`，结束用 `deleteKittyImage()` 清理。
 
-不支持图像协议的终端仍然走字符版（braille/quad/half/ascii），由 `/fill` 切换。
+主界面（启动动画、`/orca`）在 **pi-tui 宿主** 且终端支持 Kitty/iTerm 图形协议时自动走位图；
+`DSH_TUI_INK_WHALE_BITMAP=0` 可强制字符版。不支持图像协议的终端仍然走字符版（braille/quad/half/ascii），由 `/fill` 切换。
