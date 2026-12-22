@@ -412,8 +412,8 @@ npm run whale         # 重新生成并打印几帧预览
 - **思考过程 / reasoning**：以可折叠「过程块」展示活动标题与工具步骤，不单独渲染模型原始 reasoning 通道；**无语法高亮**。
 - **Markdown**：助手正文走 `marked` 渲染（表格、列表等）；用户气泡仍按纯文本折行；无代码块语法着色。
 - **会话**：`/resume` 可列出并只读观察本机 `DSH_HOME` 下的历史会话；写操作需先接管所有权。`/reload` 热重载后会自动 resume 标记里的会话。
-- **子代理审批**：父会话上 `onApproval` / `onQuestion` 对子代理 session id 会直接 `next()`，无专用 UI，工具往往按「无人应答」失败。
-- **性能**：每帧仍全量重算转录布局；超长会话在内存中按 `MAX_ENTRIES`（3000）裁掉最旧条目，底栏会短暂提示省略数量。
+- **子代理审批**：只读观察时对非当前 session id 仍 `next()` 透传；**已接管所有权且 agent 存活**时，子代理 session 上的审批/提问也会在父会话 TUI 弹窗（无单独子会话 UI）。
+- **性能**：转录走增量 `bodyLayout`（按条目缓存 layout slice，Markdown 流式节流到 ~100ms）；超长会话在内存中按 `MAX_ENTRIES`（3000）裁掉最旧条目，底栏会短暂提示省略数量。
 - **环境**：会话列表依赖 `lsof` 读锁（缺失时只是少显示持有者）；App **peer** 模式与 DSH 0.3.x 内部 API 耦合，升级宿主需回归。
 - 只有 `dsh-base` 的 profile 里没有 `ask_user_question` 工具；要让它出现得挂
   `@deepseek-ai/dsh-tool-ask-user`（真实 tui profile 里已有）。
